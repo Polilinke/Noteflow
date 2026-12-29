@@ -1,4 +1,4 @@
-""""PySide6 desktop interface for NoteFlow live notation."""
+"""PySide6 desktop interface for NoteFlow live notation."""
 from __future__ import annotations
 
 import asyncio
