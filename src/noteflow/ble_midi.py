@@ -11,6 +11,7 @@ from bleak import BleakClient, BleakScanner
 
 MIDI_SERVICE_UUID = "03b80e5a-ede8-4b33-a751-6ce34ec4c700"
 MIDI_CHARACTERISTIC_UUID = "7772e5db-3868-4112-a1a9-f2669d106bf3"
+SUSTAIN_PEDAL_CC = 64
 
 
 @dataclass(frozen=True)
@@ -23,22 +24,18 @@ class MidiEvent:
 
 
 def decode_ble_midi_packet(data: bytes) -> list[MidiEvent]:
-    """Decode the common BLE-MIDI channel-voice messages in one notification."""
+    """Decode common BLE-MIDI channel-voice messages, including sustain pedal."""
     if len(data) < 3:
         return []
 
     events: list[MidiEvent] = []
     packet_time = int(time.time() * 1000)
-    # The first byte is the BLE-MIDI header timestamp. Each following
-    # message begins with its own timestamp byte, followed by MIDI status
-    # and data. Keep these positions explicit so note-off status 0x80 is
-    # never mistaken for a timestamp.
     if data[0] & 0x80 == 0:
         return []
     i = 1
 
     while i < len(data):
-        # Per-message timestamp.
+        # Each MIDI message is preceded by a BLE-MIDI timestamp.
         if data[i] & 0x80 == 0:
             break
         i += 1
@@ -62,9 +59,18 @@ def decode_ble_midi_packet(data: bytes) -> list[MidiEvent]:
                 events.append(MidiEvent("note_off", channel, note, velocity, packet_time))
             else:
                 events.append(MidiEvent("note_on", channel, note, velocity, packet_time))
+        elif command == 0xB0:
+            if i + 1 >= len(data):
+                break
+            controller = data[i] & 0x7F
+            value = data[i + 1] & 0x7F
+            i += 2
+            if controller == SUSTAIN_PEDAL_CC:
+                kind = "sustain_on" if value >= 64 else "sustain_off"
+                events.append(MidiEvent(kind, channel, controller, value, packet_time))
         elif command in (0xC0, 0xD0):
             i += 1
-        elif command in (0xA0, 0xB0, 0xE0):
+        elif command in (0xA0, 0xE0):
             i += 2
         else:
             break
