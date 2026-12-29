@@ -1,242 +1,257 @@
-"""PySide6 desktop interface for NoteFlow."""
-
+""""PySide6 desktop interface for NoteFlow live notation."""
 from __future__ import annotations
 
 import asyncio
-import threading
+import json
 import traceback
-from collections import deque
+from collections import defaultdict
+from dataclasses import asdict
+from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal
-from PySide6.QtGui import QFont, QPainter, QPen, QBrush
+from PySide6.QtCore import Qt, QThread, Signal, QStandardPaths
+from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QAction
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow,
-    QPushButton, QVBoxLayout, QWidget,
+    QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
+    QVBoxLayout, QWidget, QScrollArea, QTabWidget, QListWidget, QFileDialog,
+    QMessageBox, QInputDialog,
 )
 
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
 from noteflow.notation import note_name, staff_position
 
 
+def library_dir() -> Path:
+    path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / "Sheets"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
 class StaffView(QWidget):
+    """Scrollable black-page grand staff with timed notes and pedal markings."""
     def __init__(self) -> None:
         super().__init__()
-        self.setMinimumHeight(270)
-        self.notes: deque[int] = deque(maxlen=18)
+        self.setMinimumHeight(410)
+        self.setMinimumWidth(1500)
+        self.records: list[dict] = []
+        self.pedals: list[dict] = []
+        self.paused = False
+        self.origin_ms: int | None = None
+        self.pixels_per_second = 120.0
+        self.setStyleSheet("background:#000;")
 
-    def add_note(self, pitch: int) -> None:
-        self.notes.append(pitch)
-        self.update()
+    def clear(self) -> None:
+        self.records.clear(); self.pedals.clear(); self.origin_ms = None
+        self.setMinimumWidth(1500); self.update()
+
+    def load_data(self, data: dict) -> None:
+        self.records = list(data.get("notes", []))
+        self.pedals = list(data.get("pedals", []))
+        times = [n.get("start", 0) for n in self.records] + [p.get("time", 0) for p in self.pedals]
+        self.origin_ms = min(times) if times else None
+        self._resize_for_content(); self.update()
+
+    def _resize_for_content(self) -> None:
+        last = max([n.get("start", 0) + n.get("duration", 350) for n in self.records] + [p.get("time", 0) for p in self.pedals] + [0])
+        self.setMinimumWidth(max(1500, int(150 + last / 1000 * self.pixels_per_second)))
+
+    def add_event(self, event: MidiEvent) -> None:
+        if event.kind == "sustain_on":
+            self.pedals.append({"time": event.timestamp_ms, "down": True})
+        elif event.kind == "sustain_off":
+            self.pedals.append({"time": event.timestamp_ms, "down": False})
+        elif event.kind == "note_on":
+            self.records.append({"pitch": event.note, "velocity": event.velocity, "start": event.timestamp_ms, "duration": 350, "end": None})
+        elif event.kind == "note_off":
+            for note in reversed(self.records):
+                if note["pitch"] == event.note and note.get("end") is None:
+                    note["end"] = event.timestamp_ms
+                    note["duration"] = max(90, event.timestamp_ms - note["start"])
+                    break
+        if self.origin_ms is None:
+            self.origin_ms = event.timestamp_ms
+        self._resize_for_content(); self.update()
 
     def paintEvent(self, _event) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
-        painter.setPen(QPen(Qt.GlobalColor.white, 1))
-        painter.setFont(QFont("Segoe UI", 10))
-        painter.drawText(18, 25, "LIVE GRAND STAFF  ·  PITCH PREVIEW")
-
-        left, right = 70, self.width() - 24
-        top = 65
-        spacing = 12
-        # Treble staff and bass staff.
-        for base in (top, top + 105):
-            for line in range(5):
-                y = base + line * spacing
-                painter.drawLine(left, y, right, y)
-        painter.setFont(QFont("Segoe UI Symbol", 29))
-        painter.drawText(22, top + 42, "𝄞")
-        painter.drawText(22, top + 147, "𝄢")
-        painter.setFont(QFont("Segoe UI", 8))
-        painter.drawText(left, top + 72, "Treble")
-        painter.drawText(left, top + 177, "Bass")
-
-        # Display the most recent pitches on their corresponding staff.
-        visible = list(self.notes)[-12:]
-        for index, pitch in enumerate(visible):
-            clef, step = staff_position(pitch)
-            base = top + 48 if clef == "treble" else top + 153
-            x = right - (len(visible) - index - 1) * 42
-            y = base - step * (spacing / 2)
-            painter.setPen(QPen(Qt.GlobalColor.white, 1.4))
-            painter.setBrush(QBrush(Qt.GlobalColor.white))
-            painter.drawEllipse(int(x - 6), int(y - 4), 12, 8)
-            painter.setPen(QPen(Qt.GlobalColor.cyan, 1))
-            painter.drawText(int(x - 18), int(y - 10), note_name(pitch))
-        painter.end()
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), Qt.GlobalColor.black)
+        white = QPen(Qt.GlobalColor.white, 1.35)
+        p.setPen(white); p.setFont(QFont("Segoe UI", 10))
+        p.drawText(22, 24, "NOTEFLOW  /  LIVE SCORE  /  4·4")
+        left, treble_top, bass_top, gap = 95, 70, 220, 12
+        right = self.width() - 28
+        for top in (treble_top, bass_top):
+            for i in range(5):
+                y = top + i * gap
+                p.drawLine(left, y, right, y)
+        p.setFont(QFont("Segoe UI Symbol", 34))
+        p.drawText(28, treble_top + 42, "𝄞"); p.drawText(28, bass_top + 42, "𝄢")
+        p.setFont(QFont("Segoe UI", 9)); p.drawText(26, 355, "PED.")
+        # Bar lines: 4/4 at 120 BPM (2 seconds per measure).
+        p.setPen(QPen(Qt.GlobalColor.white, 0.8))
+        for x in range(145, self.width(), 240):
+            p.drawLine(x, treble_top, x, bass_top + 48)
+        # Notes at time-proportional horizontal positions; simultaneous notes share x.
+        origin = self.origin_ms or 0
+        grouped: dict[int, list[dict]] = defaultdict(list)
+        for note in self.records:
+            x = 145 + int((note["start"] - origin) / 1000 * self.pixels_per_second)
+            grouped[x].append(note)
+        for x, chord in grouped.items():
+            for note in chord:
+                clef, step = staff_position(int(note["pitch"]))
+                base = treble_top + 48 if clef == "treble" else bass_top + 48
+                y = int(base - step * (gap / 2))
+                # Ledger lines above/below staff where required.
+                if y < (treble_top if clef == "treble" else bass_top) or y > (treble_top + 48 if clef == "treble" else bass_top + 48):
+                    ledger_y = base - round(step / 2) * gap
+                    p.setPen(white); p.drawLine(x - 11, ledger_y, x + 11, ledger_y)
+                p.setPen(QPen(Qt.GlobalColor.white, 1)); p.setBrush(QBrush(Qt.GlobalColor.white))
+                p.save(); p.translate(x, y); p.rotate(-18); p.drawEllipse(-7, -4, 14, 8); p.restore()
+                # Stem direction and duration flag.
+                p.setPen(QPen(Qt.GlobalColor.white, 1.4))
+                stem_up = step <= 2
+                sx = x + (6 if stem_up else -6)
+                sy = y - 3 if stem_up else y + 3
+                ey = sy - 31 if stem_up else sy + 31
+                p.drawLine(sx, sy, sx, ey)
+                dur = max(90, int(note.get("duration", 350)))
+                if dur < 260:
+                    p.drawLine(sx, ey, sx + (10 if stem_up else -10), ey + (7 if stem_up else -7))
+                elif dur >= 850:
+                    p.setBrush(Qt.BrushStyle.NoBrush); p.drawEllipse(x - 7, y - 4, 14, 8)
+        # Sustain pedal spans are drawn as conventional Ped. and release marks.
+        pedal_down = None
+        p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
+        for pedal in sorted(self.pedals, key=lambda v: v["time"]):
+            x = 145 + int((pedal["time"] - origin) / 1000 * self.pixels_per_second)
+            if pedal["down"]:
+                pedal_down = x; p.drawText(x, 375, "Ped.")
+            else:
+                if pedal_down is not None:
+                    p.drawLine(pedal_down + 2, 380, x - 3, 380)
+                p.drawText(x - 2, 375, "*"); pedal_down = None
+        if pedal_down is not None:
+            p.drawLine(pedal_down + 2, 380, min(self.width() - 20, pedal_down + 180), 380)
+        p.end()
 
 
 class MidiWorker(QThread):
-    status = Signal(str)
-    devices = Signal(object)
-    note = Signal(object)
-    error = Signal(str)
-
+    status = Signal(str); devices = Signal(object); note = Signal(object); error = Signal(str)
     def __init__(self) -> None:
-        super().__init__()
-        self.loop: asyncio.AbstractEventLoop | None = None
-        self.connection: BleMidiConnection | None = None
-        self.address: str | None = None
-        self._command: asyncio.Queue | None = None
-        self._connect_task: asyncio.Task | None = None
-
-    def run(self) -> None:
-        asyncio.run(self._main())
-
+        super().__init__(); self.loop = None; self.connection = None; self._command = None; self._connect_task = None
+    def run(self) -> None: asyncio.run(self._main())
     async def _main(self) -> None:
-        self.loop = asyncio.get_running_loop()
-        self._command = asyncio.Queue()
+        self.loop = asyncio.get_running_loop(); self._command = asyncio.Queue()
         self.connection = BleMidiConnection(self.note.emit, self.status.emit)
         while True:
             command, value = await self._command.get()
             try:
                 if command == "scan":
-                    self.devices.emit(await self.connection.scan())
-                    self.status.emit("Scan complete. Select your RP107 MIDI device.")
+                    self.devices.emit(await self.connection.scan()); self.status.emit("Scan complete. Select your RP107 MIDI device.")
                 elif command == "connect":
-                    self.address = value
-                    if self._connect_task and not self._connect_task.done():
-                        self.status.emit("Already connecting or connected.")
-                    else:
-                        self._connect_task = asyncio.create_task(self._connect(value))
-                elif command == "disconnect":
-                    await self.connection.disconnect()
-                elif command == "stop":
-                    await self.connection.disconnect()
-                    break
+                    if self._connect_task and not self._connect_task.done(): self.status.emit("Already connecting or connected.")
+                    else: self._connect_task = asyncio.create_task(self._connect(value))
+                elif command == "disconnect": await self.connection.disconnect()
+                elif command == "stop": await self.connection.disconnect(); break
             except Exception as exc:
-                print(f"NoteFlow worker error: {type(exc).__name__}: {exc}", flush=True)
-                traceback.print_exc()
-                self.error.emit(f"{type(exc).__name__}: {exc}")
-
+                traceback.print_exc(); self.error.emit(f"{type(exc).__name__}: {exc}")
     async def _connect(self, address: str) -> None:
-        try:
-            await self.connection.connect(address)
+        try: await self.connection.connect(address)
         except Exception as exc:
-            print(f"NoteFlow Bluetooth connection error: {type(exc).__name__}: {exc}", flush=True)
-            traceback.print_exc()
-            self.error.emit(f"{type(exc).__name__}: {exc}")
-
+            print(f"NoteFlow Bluetooth connection error: {type(exc).__name__}: {exc}", flush=True); traceback.print_exc(); self.error.emit(f"{type(exc).__name__}: {exc}")
     def send(self, command: str, value=None) -> None:
-        if self.loop and self._command:
-            asyncio.run_coroutine_threadsafe(self._command.put((command, value)), self.loop)
+        if self.loop and self._command: asyncio.run_coroutine_threadsafe(self._command.put((command, value)), self.loop)
 
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
-        super().__init__()
-        self.setWindowTitle("NoteFlow — Live Piano Transcription")
-        self.resize(1050, 700)
-        self.setMinimumSize(780, 560)
-        self.worker = MidiWorker()
-        self.worker.status.connect(self.set_status)
-        self.worker.devices.connect(self.show_devices)
-        self.worker.note.connect(self.show_note)
-        self.worker.error.connect(self.show_error)
-        self.worker.start()
-
-        root = QWidget()
-        root.setStyleSheet("""
-            QWidget { background: #08111d; color: #e8f1fb; font-family: 'Segoe UI'; }
-            QLabel#muted { color: #91a4ba; }
-            QPushButton, QComboBox { background: #13263a; border: 1px solid #28435e; border-radius: 8px; padding: 10px 14px; }
-            QPushButton:hover { background: #1b3853; }
-        """)
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(28, 24, 28, 24)
-        layout.setSpacing(16)
-
-        heading = QLabel("NoteFlow")
-        heading.setStyleSheet("font-size: 30px; font-weight: 700; color: #f3f7fc;")
-        subtitle = QLabel("Live Bluetooth MIDI transcription · Roland RP107")
-        subtitle.setObjectName("muted")
-        layout.addWidget(heading)
-        layout.addWidget(subtitle)
-
-        controls = QHBoxLayout()
-        self.scan_button = QPushButton("Scan for piano")
-        self.scan_button.clicked.connect(lambda: self.worker.send("scan"))
-        self.device_box = QComboBox()
-        self.device_box.setMinimumWidth(280)
-        self.connect_button = QPushButton("Connect")
-        self.connect_button.clicked.connect(self.connect_device)
-        self.disconnect_button = QPushButton("Disconnect")
-        self.disconnect_button.clicked.connect(lambda: self.worker.send("disconnect"))
-        controls.addWidget(self.scan_button)
-        controls.addWidget(self.device_box, 1)
-        controls.addWidget(self.connect_button)
-        controls.addWidget(self.disconnect_button)
-        layout.addLayout(controls)
-
-        self.staff = StaffView()
-        self.staff.setStyleSheet("background: #0d1a29; border: 1px solid #20364c; border-radius: 12px;")
-        layout.addWidget(self.staff, 1)
-
-        self.latest = QLabel("Waiting for MIDI input")
-        self.latest.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.latest.setStyleSheet("font-size: 24px; font-weight: 600; color: #6ee7d8; padding: 12px;")
-        layout.addWidget(self.latest)
-
-        self.event_label = QLabel("Notes received: 0")
-        self.event_label.setObjectName("muted")
-        layout.addWidget(self.event_label)
-
-        self.pedal_label = QLabel("Sustain pedal: released")
-        self.pedal_label.setObjectName("muted")
-        layout.addWidget(self.pedal_label)
-        self.status_label = QLabel("Ready · Turn on Bluetooth, then scan for your RP107.")
-        self.status_label.setObjectName("muted")
-        layout.addWidget(self.status_label)
-        self.setCentralWidget(root)
-        self.count = 0
+        super().__init__(); self.setWindowTitle("NoteFlow — Live Piano Transcription"); self.resize(1250, 820); self.setMinimumSize(900, 620)
+        self.worker = MidiWorker(); self.worker.status.connect(self.set_status); self.worker.devices.connect(self.show_devices); self.worker.note.connect(self.show_note); self.worker.error.connect(self.show_error); self.worker.start()
+        self.paused = False; self.pending: dict[tuple[int, int], list[int]] = {}; self.count = 0
+        root = QWidget(); root.setStyleSheet("QWidget{background:#080808;color:#f5f5f5;font-family:'Segoe UI';} QLabel#muted{color:#aaa;} QPushButton,QComboBox,QListWidget{background:#191919;color:#fff;border:1px solid #555;border-radius:6px;padding:8px;} QPushButton:hover{background:#303030;} QTabWidget::pane{border:1px solid #333;}")
+        outer = QVBoxLayout(root); outer.setContentsMargins(22,18,22,18)
+        title = QLabel("NoteFlow"); title.setStyleSheet("font-size:28px;font-weight:700;")
+        outer.addWidget(title); outer.addWidget(QLabel("Live grand-staff transcription · Roland RP107"))
+        self.tabs = QTabWidget(); outer.addWidget(self.tabs, 1)
+        live = QWidget(); ll = QVBoxLayout(live)
+        controls = QHBoxLayout(); self.scan_button = QPushButton("Scan for piano"); self.scan_button.clicked.connect(lambda: self.worker.send("scan"))
+        self.device_box = QComboBox(); self.device_box.setMinimumWidth(260); self.connect_button = QPushButton("Connect"); self.connect_button.clicked.connect(self.connect_device)
+        self.disconnect_button = QPushButton("Disconnect"); self.disconnect_button.clicked.connect(lambda: self.worker.send("disconnect"))
+        self.pause_button = QPushButton("Pause writing"); self.pause_button.clicked.connect(self.toggle_pause)
+        self.save_button = QPushButton("Save sheet"); self.save_button.clicked.connect(self.save_sheet)
+        self.new_button = QPushButton("New sheet"); self.new_button.clicked.connect(self.new_sheet)
+        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.save_button,self.new_button): controls.addWidget(w)
+        ll.addLayout(controls)
+        self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.staff = StaffView(); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
+        self.latest = QLabel("Waiting for MIDI input"); self.latest.setAlignment(Qt.AlignmentFlag.AlignCenter); self.latest.setStyleSheet("font-size:20px;font-weight:600;padding:8px;"); ll.addWidget(self.latest)
+        self.event_label = QLabel("Notes received: 0"); self.event_label.setObjectName("muted"); ll.addWidget(self.event_label)
+        self.pedal_label = QLabel("Sustain pedal: released"); self.pedal_label.setObjectName("muted"); ll.addWidget(self.pedal_label)
+        self.status_label = QLabel("Ready · Turn on Bluetooth, then scan for your RP107."); self.status_label.setObjectName("muted"); ll.addWidget(self.status_label)
+        self.tabs.addTab(live,"Live transcription")
+        library = QWidget(); bl = QVBoxLayout(library); bl.addWidget(QLabel("Saved sheet music"))
+        self.library_list = QListWidget(); bl.addWidget(self.library_list,1)
+        row = QHBoxLayout(); refresh = QPushButton("Refresh library"); refresh.clicked.connect(self.refresh_library); open_btn = QPushButton("Open selected"); open_btn.clicked.connect(self.open_selected); delete_btn = QPushButton("Delete selected"); delete_btn.clicked.connect(self.delete_selected)
+        row.addWidget(refresh); row.addWidget(open_btn); row.addWidget(delete_btn); bl.addLayout(row); self.tabs.addTab(library,"Sheet library")
+        self.setCentralWidget(root); self.refresh_library()
 
     def connect_device(self) -> None:
-        address = self.device_box.currentData()
-        if address:
-            self.worker.send("connect", address)
-
+        if self.device_box.currentData(): self.worker.send("connect",self.device_box.currentData())
     def show_devices(self, devices) -> None:
         self.device_box.clear()
-        for name, address in devices:
-            self.device_box.addItem(f"{name}  ·  {address}", address)
-        if not devices:
-            self.set_status("No matching device found. Wake the piano and scan again.")
-
+        for name,address in devices: self.device_box.addItem(f"{name} · {address}",address)
+        if not devices: self.set_status("No matching device found. Wake the piano and scan again.")
     def show_note(self, event: MidiEvent) -> None:
-        if event.kind == "sustain_on":
-            self.pedal_label.setText("Sustain pedal: pressed")
-            self.pedal_label.setStyleSheet("color: #6ee7d8; font-weight: 600;")
-            return
-        if event.kind == "sustain_off":
-            self.pedal_label.setText("Sustain pedal: released")
-            self.pedal_label.setStyleSheet("")
-            return
-        if event.kind != "note_on":
-            return
-        self.count += 1
-        name = note_name(event.note)
-        self.latest.setText(f"{name}  ·  velocity {event.velocity}")
-        self.event_label.setText(f"Notes received: {self.count}")
-        self.staff.add_note(event.note)
-
-    def set_status(self, message: str) -> None:
-        self.status_label.setText(message)
-
-    def show_error(self, message: str) -> None:
-        self.status_label.setText(f"Error: {message}")
-
-    def closeEvent(self, event) -> None:
-        self.worker.send("stop")
-        self.worker.wait(2500)
-        super().closeEvent(event)
+        if event.kind == "sustain_on": self.pedal_label.setText("Sustain pedal: pressed")
+        elif event.kind == "sustain_off": self.pedal_label.setText("Sustain pedal: released")
+        elif event.kind == "note_on":
+            if self.paused: return
+            self.count += 1; self.latest.setText(f"{note_name(event.note)} · velocity {event.velocity}"); self.event_label.setText(f"Notes received: {self.count}")
+            self.pending.setdefault((event.channel,event.note),[]).append(len(self.staff.records)); self.staff.add_event(event)
+        elif event.kind == "note_off" and not self.paused: self.staff.add_event(event)
+        elif event.kind in ("sustain_on","sustain_off") and not self.paused: self.staff.add_event(event)
+        self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
+    def toggle_pause(self) -> None:
+        self.paused = not self.paused; self.pause_button.setText("Resume writing" if self.paused else "Pause writing"); self.set_status("Writing paused — MIDI remains connected." if self.paused else "Writing resumed.")
+    def set_status(self,message:str) -> None: self.status_label.setText(message)
+    def show_error(self,message:str) -> None: self.set_status(f"Error: {message}")
+    def new_sheet(self) -> None:
+        if self.staff.records or self.staff.pedals:
+            answer = QMessageBox.question(self,"New sheet","Start a new sheet? Save the current one first if you want to keep it.")
+            if answer != QMessageBox.StandardButton.Yes: return
+        self.staff.clear(); self.count=0; self.event_label.setText("Notes received: 0"); self.latest.setText("Waiting for MIDI input")
+    def save_sheet(self) -> None:
+        if not self.staff.records and not self.staff.pedals:
+            QMessageBox.information(self,"Nothing to save","Play something first, then save the sheet."); return
+        name,ok = QInputDialog.getText(self,"Save sheet","Name this recording:")
+        if not ok or not name.strip(): return
+        safe = "".join(c for c in name.strip() if c.isalnum() or c in " -_").strip() or "Untitled"
+        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"tempo_bpm":120,"time_signature":"4/4"}
+        path=library_dir()/(safe+".json")
+        if path.exists():
+            answer=QMessageBox.question(self,"Replace sheet",f"{safe} already exists. Replace it?")
+            if answer != QMessageBox.StandardButton.Yes: return
+        path.write_text(json.dumps(data,indent=2),encoding="utf-8"); self.refresh_library(); self.set_status(f"Saved '{safe}' to your sheet library.")
+    def refresh_library(self) -> None:
+        self.library_list.clear()
+        for path in sorted(library_dir().glob("*.json"),key=lambda p:p.stat().st_mtime,reverse=True): self.library_list.addItem(path.stem)
+    def open_selected(self) -> None:
+        item=self.library_list.currentItem()
+        if not item: return
+        path=library_dir()/(item.text()+".json")
+        try:
+            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
+        except Exception as exc: QMessageBox.critical(self,"Could not open sheet",str(exc))
+    def delete_selected(self) -> None:
+        item=self.library_list.currentItem()
+        if not item: return
+        path=library_dir()/(item.text()+".json")
+        if QMessageBox.question(self,"Delete sheet",f"Delete '{item.text()}'?") == QMessageBox.StandardButton.Yes: path.unlink(missing_ok=True); self.refresh_library()
+    def closeEvent(self,event) -> None:
+        self.worker.send("stop"); self.worker.wait(2500); super().closeEvent(event)
 
 
 def main() -> None:
-    app = QApplication([])
-    window = MainWindow()
-    window.show()
-    app.exec()
+    app=QApplication([]); window=MainWindow(); window.show(); app.exec()
 
-
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()
