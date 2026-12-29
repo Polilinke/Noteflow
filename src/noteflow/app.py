@@ -100,6 +100,9 @@ class MidiWorker(QThread):
                         self._connect_task = asyncio.create_task(self._connect(value))
                 elif command == "disconnect":
                     await self.connection.disconnect()
+                elif command == "stop":
+                    await self.connection.disconnect()
+                    break
             except Exception as exc:
                 self.error.emit(str(exc))
                 self.status.emit("Connection failed")
@@ -208,9 +211,8 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Error: {message}")
 
     def closeEvent(self, event) -> None:
-        self.worker.send("disconnect")
-        self.worker.quit()
-        self.worker.wait(1500)
+        self.worker.send("stop")
+        self.worker.wait(2500)
         super().closeEvent(event)
 
 
