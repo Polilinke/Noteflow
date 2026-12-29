@@ -77,6 +77,7 @@ class MidiWorker(QThread):
         self.connection: BleMidiConnection | None = None
         self.address: str | None = None
         self._command: asyncio.Queue | None = None
+        self._connect_task: asyncio.Task | None = None
 
     def run(self) -> None:
         asyncio.run(self._main())
@@ -93,12 +94,22 @@ class MidiWorker(QThread):
                     self.status.emit("Scan complete. Select your RP107 MIDI device.")
                 elif command == "connect":
                     self.address = value
-                    await self.connection.connect(value)
+                    if self._connect_task and not self._connect_task.done():
+                        self.status.emit("Already connecting or connected.")
+                    else:
+                        self._connect_task = asyncio.create_task(self._connect(value))
                 elif command == "disconnect":
                     await self.connection.disconnect()
             except Exception as exc:
                 self.error.emit(str(exc))
                 self.status.emit("Connection failed")
+
+    async def _connect(self, address: str) -> None:
+        try:
+            await self.connection.connect(address)
+        except Exception as exc:
+            self.error.emit(str(exc))
+            self.status.emit("Connection failed")
 
     def send(self, command: str, value=None) -> None:
         if self.loop and self._command:
