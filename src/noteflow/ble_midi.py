@@ -107,7 +107,8 @@ class BleMidiConnection:
         if not self._client.is_connected:
             raise RuntimeError("Windows could not establish the Bluetooth connection.")
 
-        services = await self._client.get_services()
+        # Bleak discovers GATT services during connect; access the services property.
+        services = self._client.services
         characteristic = None
         for service in services:
             if service.uuid.lower() == MIDI_SERVICE_UUID:
