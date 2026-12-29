@@ -28,44 +28,37 @@ def decode_ble_midi_packet(data: bytes) -> list[MidiEvent]:
         return []
 
     events: list[MidiEvent] = []
-    i = 0
-    running_status: int | None = None
     packet_time = int(time.time() * 1000)
-
-    # A BLE-MIDI packet begins with a header timestamp (MSB set).
+    # The first byte is the BLE-MIDI header timestamp. Each following
+    # message begins with its own timestamp byte, followed by MIDI status
+    # and data. Keep these positions explicit so note-off status 0x80 is
+    # never mistaken for a timestamp.
     if data[0] & 0x80 == 0:
         return []
     i = 1
 
     while i < len(data):
-        # Timestamp bytes have their high bit set. Skip them; wall-clock
-        # receipt time is used in this first MVP.
-        if data[i] & 0x80 and (data[i] & 0xF0) == 0x80:
-            i += 1
-            if i >= len(data):
-                break
+        # Per-message timestamp.
+        if data[i] & 0x80 == 0:
+            break
+        i += 1
+        if i >= len(data):
+            break
 
-        value = data[i]
-        if value & 0x80:
-            running_status = value
-            i += 1
-        elif running_status is None:
-            i += 1
-            continue
-
-        status = running_status
+        status = data[i]
+        if status & 0x80 == 0:
+            break
+        i += 1
         command = status & 0xF0
         channel = status & 0x0F
 
-        # This MVP consumes note-on and note-off only. Other channel voice
-        # messages are skipped according to their MIDI data length.
         if command in (0x80, 0x90):
             if i + 1 >= len(data):
                 break
             note = data[i] & 0x7F
             velocity = data[i + 1] & 0x7F
             i += 2
-            if command == 0x80 or (command == 0x90 and velocity == 0):
+            if command == 0x80 or velocity == 0:
                 events.append(MidiEvent("note_off", channel, note, velocity, packet_time))
             else:
                 events.append(MidiEvent("note_on", channel, note, velocity, packet_time))
@@ -74,9 +67,7 @@ def decode_ble_midi_packet(data: bytes) -> list[MidiEvent]:
         elif command in (0xA0, 0xB0, 0xE0):
             i += 2
         else:
-            # System messages are outside the MVP's scope.
-            i += 1
-            running_status = None
+            break
 
     return events
 
