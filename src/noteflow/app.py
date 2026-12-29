@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
-from noteflow.notation import note_name, staff_position
+from noteflow.notation import note_name, note_spelling, staff_position
 
 
 def library_dir() -> Path:
@@ -105,6 +105,10 @@ class StaffView(QWidget):
                 if y < (treble_top if clef == "treble" else bass_top) or y > (treble_top + 48 if clef == "treble" else bass_top + 48):
                     ledger_y = base - round(step / 2) * gap
                     p.setPen(white); p.drawLine(x - 11, ledger_y, x + 11, ledger_y)
+                letter, accidental, octave = note_spelling(int(note["pitch"]))
+                if accidental:
+                    p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Segoe UI Symbol", 13))
+                    p.drawText(x - 20, y + 5, accidental)
                 p.setPen(QPen(Qt.GlobalColor.white, 1)); p.setBrush(QBrush(Qt.GlobalColor.white))
                 p.save(); p.translate(x, y); p.rotate(-18); p.drawEllipse(-7, -4, 14, 8); p.restore()
                 # Stem direction and duration flag.
