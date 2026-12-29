@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import traceback
 from collections import deque
 
 from PySide6.QtCore import Qt, QThread, Signal
@@ -104,15 +105,17 @@ class MidiWorker(QThread):
                     await self.connection.disconnect()
                     break
             except Exception as exc:
-                self.error.emit(str(exc))
-                self.status.emit("Connection failed")
+                print(f"NoteFlow worker error: {type(exc).__name__}: {exc}", flush=True)
+                traceback.print_exc()
+                self.error.emit(f"{type(exc).__name__}: {exc}")
 
     async def _connect(self, address: str) -> None:
         try:
             await self.connection.connect(address)
         except Exception as exc:
-            self.error.emit(str(exc))
-            self.status.emit("Connection failed")
+            print(f"NoteFlow Bluetooth connection error: {type(exc).__name__}: {exc}", flush=True)
+            traceback.print_exc()
+            self.error.emit(f"{type(exc).__name__}: {exc}")
 
     def send(self, command: str, value=None) -> None:
         if self.loop and self._command:
