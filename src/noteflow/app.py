@@ -177,6 +177,10 @@ class MainWindow(QMainWindow):
         self.event_label = QLabel("Notes received: 0")
         self.event_label.setObjectName("muted")
         layout.addWidget(self.event_label)
+
+        self.pedal_label = QLabel("Sustain pedal: released")
+        self.pedal_label.setObjectName("muted")
+        layout.addWidget(self.pedal_label)
         self.status_label = QLabel("Ready · Turn on Bluetooth, then scan for your RP107.")
         self.status_label.setObjectName("muted")
         layout.addWidget(self.status_label)
@@ -196,6 +200,14 @@ class MainWindow(QMainWindow):
             self.set_status("No matching device found. Wake the piano and scan again.")
 
     def show_note(self, event: MidiEvent) -> None:
+        if event.kind == "sustain_on":
+            self.pedal_label.setText("Sustain pedal: pressed")
+            self.pedal_label.setStyleSheet("color: #6ee7d8; font-weight: 600;")
+            return
+        if event.kind == "sustain_off":
+            self.pedal_label.setText("Sustain pedal: released")
+            self.pedal_label.setStyleSheet("")
+            return
         if event.kind != "note_on":
             return
         self.count += 1
