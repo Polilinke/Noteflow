@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
 from noteflow.notation import note_name, note_spelling, staff_position
-from noteflow.musical_intelligence import chord_events, dynamic_from_velocity
+from noteflow.musical_intelligence import chord_events, dynamic_from_velocity, close_note_record
 
 def app_data_dir() -> Path:
     path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
@@ -190,15 +190,7 @@ class StaffView(QWidget):
                 "duration": 350, "end": None,
             })
         elif event.kind == "note_off":
-            # Pair note-off with the oldest still-open note of the same pitch
-            # and MIDI channel. This preserves overlapping/repeated-note events.
-            for note in self.records:
-                if (int(note.get("pitch", -1)) == event.note
-                        and int(note.get("channel", 0)) == event.channel
-                        and note.get("end") is None):
-                    note["end"] = event.timestamp_ms
-                    note["duration"] = max(1, event.timestamp_ms - int(note["start"]))
-                    break
+            close_note_record(self.records, event.channel, event.note, event.timestamp_ms)
         if self.origin_ms is None:
             self.origin_ms = event.timestamp_ms
         self._resize_for_content(); self.update()
