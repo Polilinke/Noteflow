@@ -83,8 +83,10 @@ def build_musicxml(data: dict) -> str:
                 backup = ET.SubElement(measure, "backup")
                 ET.SubElement(backup, "duration").text = str(int(round(measure_ms / beat_ms * divisions)))
             cursor = 0
+            last_onset = None
             for index, note in by_staff[staff_number]:
                 offset = int(round((int(note.get("start", 0)) - start_ms) / beat_ms * divisions))
+                is_chord_tone = offset == last_onset
                 if offset > cursor:
                     forward = ET.SubElement(measure, "forward")
                     ET.SubElement(forward, "duration").text = str(offset - cursor)
@@ -104,6 +106,8 @@ def build_musicxml(data: dict) -> str:
                 ET.SubElement(pitch, "step").text = step
                 if alter: ET.SubElement(pitch, "alter").text = str(alter)
                 ET.SubElement(pitch, "octave").text = str(octave)
+                if is_chord_tone:
+                    ET.SubElement(element, "chord")
                 ET.SubElement(element, "duration").text = str(duration)
                 ET.SubElement(element, "voice").text = str(staff_number)
                 ET.SubElement(element, "type").text = _note_type(duration_ms, beat_ms)
@@ -121,7 +125,14 @@ def build_musicxml(data: dict) -> str:
                     tag = {"Staccato": "staccato", "Accent": "accent",
                            "Tenuto": "tenuto", "Marcato": "strong-accent"}.get(articulation)
                     if tag: ET.SubElement(arts, tag)
-                cursor = offset + duration
+                if not is_chord_tone:
+                    cursor = offset + duration
+                last_onset = offset
+            if staff_number == 1 and by_staff[1] and by_staff[2]:
+                measure_ticks = int(round(measure_ms / beat_ms * divisions))
+                if cursor < measure_ticks:
+                    forward = ET.SubElement(measure, "forward")
+                    ET.SubElement(forward, "duration").text = str(measure_ticks - cursor)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode")
 
 
