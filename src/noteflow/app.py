@@ -904,8 +904,8 @@ class MainWindow(QMainWindow):
         self.refresh_intelligence_views(); self.staff.update()
 
     def open_selected_take(self) -> None:
-        if self.recording_active or self.count_in_remaining: self.toggle_recording()
         path = self.selected_take_path()
+        if self.recording_active or self.count_in_remaining: self.toggle_recording()
         if not path: return
         try:
             data = json.loads(path.read_text(encoding="utf-8")); self.load_take_data(data)
