@@ -42,10 +42,11 @@ def build_musicxml(data: dict) -> str:
     score_part = ET.SubElement(part_list, "score-part", id="P1")
     ET.SubElement(score_part, "part-name").text = "Piano"
     part = ET.SubElement(root, "part", id="P1")
-    notes = sorted(data.get("notes", []), key=lambda n: (int(n.get("start", 0)), int(n.get("pitch", 60))))
-    origin = min((int(n.get("start", 0)) for n in notes), default=0)
+    notes = sorted(enumerate(data.get("notes", [])),
+                   key=lambda pair: (int(pair[1].get("start", 0)), int(pair[1].get("pitch", 60))))
+    origin = min((int(n.get("start", 0)) for _, n in notes), default=0)
     measure_ms = beat_ms * numerator * 4 / denominator
-    total_ms = max([int(n.get("start", 0)) + max(1, int(n.get("duration", 350))) for n in notes] + [origin + measure_ms])
+    total_ms = max([int(n.get("start", 0)) + max(1, int(n.get("duration", 350))) for _, n in notes] + [origin + measure_ms])
     measure_count = max(1, int((total_ms - origin + measure_ms - 1) // measure_ms))
     ties = {tuple(map(int, pair)) for pair in data.get("ties", []) if len(pair) == 2}
     for measure_index in range(measure_count):
@@ -71,7 +72,7 @@ def build_musicxml(data: dict) -> str:
             ET.SubElement(direction, "sound", tempo=str(tempo))
         start_ms = origin + measure_index * measure_ms
         end_ms = start_ms + measure_ms
-        selected = [(i, n) for i, n in enumerate(notes)
+        selected = [(i, n) for i, n in notes
                     if start_ms <= int(n.get("start", 0)) < end_ms]
         # Use a stable per-staff onset timeline; MusicXML cursor advances with backup.
         by_staff = {1: [], 2: []}
@@ -165,8 +166,8 @@ def build_midi(data: dict) -> bytes:
               (0, b"\xff\x58\x04" + bytes([numerator, denominator.bit_length() - 1, 24, 8])),
               (0, b"\xff\x59\x02" + bytes([fifths & 0xFF, 0]))]
     notes = list(data.get("notes", []))
-    origin = min([int(n.get("start", 0)) for n in notes] +
-                 [int(p.get("time", 0)) for p in data.get("pedals", [])] + [0])
+    origin_candidates = [int(n.get("start", 0)) for n in notes] + [int(p.get("time", 0)) for p in data.get("pedals", [])]
+    origin = min(origin_candidates) if origin_candidates else 0
     ties = {int(a): int(b) for a, b in data.get("ties", []) if 0 <= int(a) < len(notes) and 0 <= int(b) < len(notes)}
     incoming = set(ties.values())
     consumed = set()
