@@ -730,6 +730,7 @@ class MainWindow(QMainWindow):
         self.current_take_title = f"Take {datetime.now().strftime('%Y-%m-%d %H-%M-%S')}"
         self.take_started_iso = datetime.now().astimezone().isoformat(timespec="seconds")
         self.take_elapsed_ms = 0; self.last_event_timestamp_ms = None
+        self.recovery_path.unlink(missing_ok=True)
         self.recording_active = True
         self.recording_started_at = time.monotonic()
         self.autosave_timer.start(); self.autosave_current_take()
