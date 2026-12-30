@@ -113,8 +113,11 @@ class StaffView(QWidget):
     """Scrollable black-page grand staff with timed notes and pedal markings."""
     def __init__(self) -> None:
         super().__init__()
-        self.setMinimumHeight(410)
-        self.setMinimumWidth(1500)
+        self.SYSTEM_HEIGHT = 220
+        self.SYSTEM_WIDTH = 1000
+        self.setMinimumHeight(self.SYSTEM_HEIGHT * 3 + 35)
+        self.setMinimumWidth(900)
+        self.last_auto_scroll_system = 0
         self.records: list[dict] = []
         self.pedals: list[dict] = []
         self.markers: list[dict] = []
@@ -135,7 +138,7 @@ class StaffView(QWidget):
 
     def clear(self) -> None:
         self.records.clear(); self.pedals.clear(); self.markers.clear(); self.ties.clear(); self.pending_tie_start = None; self.origin_ms = None; self.selected_index = None
-        self.setMinimumWidth(1500); self.update()
+        self.last_auto_scroll_system = 0; self.setMinimumHeight(self.SYSTEM_HEIGHT * 3 + 35); self.update()
 
     def load_data(self, data: dict) -> None:
         self.records = list(data.get("notes", []))
@@ -151,14 +154,28 @@ class StaffView(QWidget):
         self.origin_ms = min(times) if times else None
         self._resize_for_content(); self.update()
 
-    PAGE_WIDTH = 1100
-    PAGE_MARGIN = 70
+    def system_duration_ms(self) -> int:
+        usable_width = max(620, self.width() - 190)
+        return max(4500, int(usable_width / self.pixels_per_second * 1000))
+
+    def system_index(self, timestamp_ms: int) -> int:
+        origin = self.origin_ms or 0
+        return max(0, int(max(0, timestamp_ms - origin) // self.system_duration_ms()))
+
+    def score_position(self, timestamp_ms: int) -> tuple[int, int, int]:
+        origin = self.origin_ms or 0
+        elapsed = max(0, int(timestamp_ms) - origin)
+        duration = self.system_duration_ms()
+        system = elapsed // duration
+        within = elapsed % duration
+        x = 145 + int(within / 1000 * self.pixels_per_second)
+        return x, int(system), int(system * self.SYSTEM_HEIGHT)
 
     def _resize_for_content(self) -> None:
-        last = max([n.get("start", 0) + n.get("duration", 350) for n in self.records] + [p.get("time", 0) for p in self.pedals] + [0])
-        content_width = 145 + last / 1000 * self.pixels_per_second + 100
-        page_count = max(1, int((content_width - self.PAGE_MARGIN) // (self.PAGE_WIDTH - self.PAGE_MARGIN)) + 1)
-        self.setMinimumWidth(page_count * self.PAGE_WIDTH)
+        last = max([int(n.get("start", 0)) + int(n.get("duration", 350)) for n in self.records] + [int(p.get("time", 0)) for p in self.pedals] + [self.origin_ms or 0])
+        systems = self.system_index(last) + 1
+        self.setMinimumHeight(max(self.SYSTEM_HEIGHT * 3 + 35, systems * self.SYSTEM_HEIGHT + 35))
+        self.setMinimumWidth(900)
 
     def add_event(self, event: MidiEvent) -> None:
         if event.kind == "sustain_on":
@@ -184,10 +201,10 @@ class StaffView(QWidget):
         start = int(note["start"])
         if step:
             start = origin + int(round((start - origin) / step) * step)
-        x = 145 + int((start - origin) / 1000 * self.pixels_per_second)
+        x, system, offset = self.score_position(start)
         clef, staff_step = staff_position(int(note["pitch"]))
-        top = 70 if clef == "treble" else 220
-        return x, int(top + 48 - staff_step * 6)
+        top = 45 if clef == "treble" else 145
+        return x, int(offset + top + 48 - staff_step * 6)
 
     def mousePressEvent(self, event) -> None:
         if event.button() != Qt.MouseButton.LeftButton:
@@ -295,235 +312,168 @@ class StaffView(QWidget):
         return True, "Tie added."
 
     def cancel_tie(self) -> None:
-        self.pending_tie_start = None
-
-    def remove_tie_for_selected_note(self) -> bool:
-        if self.selected_index is None:
-            return False
-        before = len(self.ties)
-        self.ties = [pair for pair in self.ties if self.selected_index not in pair]
-        if self.pending_tie_start == self.selected_index:
-            self.pending_tie_start = None
-        changed = len(self.ties) != before
-        if changed:
-            self.update()
-        return changed
-
-    def _prune_invalid_ties(self) -> None:
-        self.ties = [
-            [first, second] for first, second in self.ties
-            if 0 <= first < len(self.records)
-            and 0 <= second < len(self.records)
-            and int(self.records[first]["pitch"]) == int(self.records[second]["pitch"])
-            and int(self.records[second]["start"]) > int(self.records[first]["start"])
-        ]
-
-    def paintEvent(self, _event) -> None:
-        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        self.pending_tie_star    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), Qt.GlobalColor.black)
         white = QPen(Qt.GlobalColor.white, 1.35)
-        p.setPen(white); p.setFont(QFont("Segoe UI", 10))
-        left, treble_top, bass_top, gap = 95, 70, 220, 12
-        # Each fixed-width region is a separate landscape score page in the horizontal workspace.
-        page_count = max(1, (self.width() + self.PAGE_WIDTH - 1) // self.PAGE_WIDTH)
-        for page in range(page_count):
-            page_left = page * self.PAGE_WIDTH
-            page_right = page_left + self.PAGE_WIDTH
-            if page:
-                p.setPen(QPen(Qt.GlobalColor.darkGray, 1.2))
-                p.drawLine(page_left, 12, page_left, 395)
-            p.setPen(white)
-            p.setFont(QFont("Segoe UI", 9))
-            p.drawText(page_left + 22, 24, f"NOTEFLOW  /  PAGE {page + 1}  /  {self.time_signature}")
-            p.setPen(white)
-            for top in (treble_top, bass_top):
-                for i in range(5):
-                    y = top + i * gap
-                    p.drawLine(page_left + left, y, page_right - 35, y)
-        p.setFont(QFont("Segoe UI Symbol", 34))
-        p.drawText(28, treble_top + 42, "𝄞"); p.drawText(28, bass_top + 42, "𝄢")
-        p.setFont(QFont("Segoe UI", 9)); p.drawText(26, 355, "PED.")
-        # Tempo is quarter-notes per minute; convert the time signature to quarter-note beats per bar.
+        left, gap = 95, 12
         beat_ms = 60000 / max(1, self.tempo_bpm)
         numerator, denominator = (int(part) for part in self.time_signature.split("/"))
         beats_per_bar = numerator * 4 / denominator
-        measure_px = beat_ms * beats_per_bar / 1000 * self.pixels_per_second
-        p.setPen(QPen(Qt.GlobalColor.white, 0.8))
-        x = 145
-        while x < self.width():
-            # Keep barlines continuous across pages; page boundaries remain visually distinct.
-            p.drawLine(int(x), treble_top, int(x), bass_top + 48)
-            x += max(1, measure_px)
-        # Subtle page edges and bottom labels make the page count explicit while scrolling.
-        p.setPen(QPen(Qt.GlobalColor.darkGray, 1, Qt.PenStyle.DashLine))
-        for page in range(1, page_count):
-            edge = page * self.PAGE_WIDTH
-            p.drawLine(edge, 12, edge, 395)
-        p.setPen(QPen(Qt.GlobalColor.gray, 1))
-        p.setFont(QFont("Segoe UI", 8))
-        for page in range(page_count):
-            p.drawText(page * self.PAGE_WIDTH + 22, 402, f"PAGE {page + 1}")
+        measure_ms = beat_ms * beats_per_bar
+        origin = self.origin_ms or 0
+        last_time = max([int(n.get("start", 0)) + int(n.get("duration", 350)) for n in self.records] + [int(p.get("time", 0)) for p in self.pedals] + [origin])
+        system_count = max(3, self.system_index(last_time) + 1)
+        duration = self.system_duration_ms()
         key_order = {"C major": ("", 0), "G major": ("♯", 1), "D major": ("♯", 2), "A major": ("♯", 3), "E major": ("♯", 4), "B major": ("♯", 5), "F♯ major": ("♯", 6), "C♯ major": ("♯", 7), "F major": ("♭", 1), "B♭ major": ("♭", 2), "E♭ major": ("♭", 3), "A♭ major": ("♭", 4), "D♭ major": ("♭", 5), "G♭ major": ("♭", 6), "C♭ major": ("♭", 7)}
         accidental, key_count = key_order.get(self.key_signature, ("", 0))
-        if key_count:
-            p.setFont(QFont("Segoe UI Symbol", 14)); p.setPen(white)
-            positions = [3, 0, 4, 1, 5, 2, 6] if accidental == "♯" else [6, 2, 5, 1, 4, 0, 3]
-            for i in range(key_count):
-                p.drawText(115 + i * 13, int(treble_top + 53 - positions[i] * (gap / 2)), accidental)
-        # Notes at time-proportional horizontal positions; simultaneous notes share x.
-        origin = self.origin_ms or 0
-        grouped: dict[int, list[dict]] = defaultdict(list)
+        for system in range(system_count):
+            offset = system * self.SYSTEM_HEIGHT
+            treble_top, bass_top = offset + 45, offset + 145
+            right = max(left + 500, self.width() - 35)
+            p.setPen(white)
+            p.setFont(QFont("Segoe UI", 9))
+            p.drawText(22, offset + 20, f"NOTEFLOW  /  SYSTEM {system + 1}  /  {self.time_signature}")
+            for top in (treble_top, bass_top):
+                for i in range(5):
+                    y = top + i * gap
+                    p.drawLine(left, y, right, y)
+            p.setFont(QFont("Segoe UI Symbol", 31))
+            p.drawText(28, treble_top + 42, "𝄞")
+            p.drawText(28, bass_top + 42, "𝄢")
+            p.setFont(QFont("Segoe UI", 8))
+            p.drawText(26, offset + 207, "PED.")
+            if key_count:
+                p.setFont(QFont("Segoe UI Symbol", 14))
+                positions = [3, 0, 4, 1, 5, 2, 6] if accidental == "♯" else [6, 2, 5, 1, 4, 0, 3]
+                for i in range(key_count):
+                    p.drawText(115 + i * 13, int(treble_top + 53 - positions[i] * (gap / 2)), accidental)
+            p.setPen(QPen(Qt.GlobalColor.white, 0.8))
+            bar_time = origin + system * duration
+            while bar_time < origin + (system + 1) * duration:
+                x, _, _ = self.score_position(bar_time)
+                if x >= 145:
+                    p.drawLine(x, treble_top, x, bass_top + 48)
+                bar_time += measure_ms
+            p.setPen(QPen(Qt.GlobalColor.darkGray, 1, Qt.PenStyle.DashLine))
+            p.drawLine(0, offset + self.SYSTEM_HEIGHT - 5, self.width(), offset + self.SYSTEM_HEIGHT - 5)
+
         quantise_step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}[self.quantisation]
         def snapped(value: int) -> int:
             return origin + int(round((value - origin) / quantise_step) * quantise_step) if quantise_step else value
-        for note_index, note in enumerate(self.records):
-            display_start = snapped(int(note["start"]))
-            x = 145 + int((display_start - origin) / 1000 * self.pixels_per_second)
-            grouped[x].append({**note, "_note_index": note_index, "_display_duration": max(1, snapped(int(note.get("start", 0) + note.get("duration", 350))) - display_start) if quantise_step else int(note.get("duration", 350))})
-        # Build notehead entries first so simultaneous notes can share a stem and
-        # neighbouring short notes can be beamed together by beat and staff.
-        entries = []
-        for x, chord in grouped.items():
-            for note in chord:
-                clef, step = staff_position(int(note["pitch"]))
-                base = treble_top + 48 if clef == "treble" else bass_top + 48
-                y = int(base - step * (gap / 2))
-                entries.append({**note, "_x": x, "_y": y, "_clef": clef, "_step": step})
-        chord_groups: dict[tuple[int, str], list[dict]] = defaultdict(list)
-        for note in entries:
-            chord_groups[(note["_x"], note["_clef"])].append(note)
 
-        beam_groups: dict[tuple[int, str, bool], list[dict]] = defaultdict(list)
-        stem_info = {}
-        for (x, clef), chord in chord_groups.items():
-            # A chord receives one stem, placed according to its average staff position.
-            average_step = sum(n["_step"] for n in chord) / len(chord)
-            stem_up = average_step <= 2
-            y_values = [n["_y"] for n in chord]
+        # Render noteheads, stems and flags in their wrapped system positions.
+        grouped: dict[tuple[int, int, str], list[dict]] = defaultdict(list)
+        for index, note in enumerate(self.records):
+            start = snapped(int(note["start"]))
+            x, system, offset = self.score_position(start)
+            clef, step = staff_position(int(note["pitch"]))
+            top = 45 if clef == "treble" else 145
+            y = int(offset + top + 48 - step * (gap / 2))
+            grouped[(system, x, clef)].append({**note, "_index": index, "_x": x, "_y": y, "_offset": offset, "_step": step})
+        for (system, x, clef), chord in grouped.items():
+            offset = system * self.SYSTEM_HEIGHT
+            top = offset + (45 if clef == "treble" else 145)
+            average = sum(n["_step"] for n in chord) / len(chord)
+            stem_up = average <= 2
             stem_note = min(chord, key=lambda n: n["_y"]) if stem_up else max(chord, key=lambda n: n["_y"])
             stem_y = stem_note["_y"] - 3 if stem_up else stem_note["_y"] + 3
             stem_x = x + (6 if stem_up else -6)
             for note in chord:
                 y = note["_y"]
-                if y < (treble_top if clef == "treble" else bass_top) or y > (treble_top + 48 if clef == "treble" else bass_top + 48):
-                    ledger_y = (treble_top + 48 if clef == "treble" else bass_top + 48) - round(note["_step"] / 2) * gap
-                    p.setPen(white); p.drawLine(x - 11, ledger_y, x + 11, ledger_y)
-                _letter, accidental, _octave = note_spelling(int(note["pitch"]))
-                if accidental:
-                    p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Segoe UI Symbol", 13))
-                    p.drawText(x - 20, y + 5, accidental)
-                is_selected = int(note.get("_note_index", -1)) == self.selected_index
-                note_color = Qt.GlobalColor.cyan if is_selected else Qt.GlobalColor.white
-                p.setPen(QPen(note_color, 2 if is_selected else 1)); p.setBrush(QBrush(note_color))
-                p.save(); p.translate(x, y); p.rotate(-18); p.drawEllipse(-8, -5, 16, 10); p.restore()
-            # Use duration and beat position to identify eighth/sixteenth-note groups.
-            longest_duration = max(int(n.get("_display_duration", n.get("duration", 350))) for n in chord)
-            beat_index = int(round((x - 145) / max(1, beat_ms / 1000 * self.pixels_per_second)))
-            beamable = beat_ms * 0.20 <= longest_duration <= beat_ms * 0.78
-            if beamable:
-                beam_groups[(beat_index, clef, stem_up)].append({
-                    "x": x, "y": stem_y, "stem_x": stem_x, "stem_up": stem_up,
-                    "duration": longest_duration, "chord": chord,
-                })
-            else:
-                end_y = stem_y + (-31 if stem_up else 31)
-                p.setPen(QPen(Qt.GlobalColor.white, 1.4)); p.drawLine(stem_x, stem_y, stem_x, end_y)
-                if longest_duration < beat_ms * 0.48:
-                    p.drawLine(stem_x, end_y, stem_x + (10 if stem_up else -10), end_y + (7 if stem_up else -7))
-                elif longest_duration >= beat_ms * 3.5:
-                    p.setBrush(Qt.BrushStyle.NoBrush)
-                    for note in chord:
-                        p.drawEllipse(note["_x"] - 7, note["_y"] - 4, 14, 8)
-
-        # Draw connected beams for adjacent eighth/sixteenth notes in the same beat.
-        beamed_note_ids = set()
-        for _group_key, beam_notes in beam_groups.items():
-            beam_notes.sort(key=lambda item: item["x"])
-            if len(beam_notes) < 2:
-                continue
-            first, last = beam_notes[0], beam_notes[-1]
-            if last["x"] - first["x"] > self.PAGE_WIDTH - 180:
-                continue
-            stem_up = first["stem_up"]
-            direction = -1 if stem_up else 1
-            beam_y = min(n["y"] for n in beam_notes) - 31 if stem_up else max(n["y"] for n in beam_notes) + 31
-            for item in beam_notes:
-                p.setPen(QPen(Qt.GlobalColor.white, 1.4))
-                p.drawLine(item["stem_x"], item["y"], item["stem_x"], beam_y)
-                for note in item["chord"]:
-                    beamed_note_ids.add(note["_note_index"])
-            # A thick sloped stroke is the primary beam.
-            p.setPen(QPen(Qt.GlobalColor.white, 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
-            p.drawLine(first["stem_x"], beam_y, last["stem_x"], beam_y + direction * 5)
-            # A second beam marks sixteenth-note groups when every member is short enough.
-            if all(item["duration"] <= beat_ms * 0.40 for item in beam_notes):
-                secondary_y = beam_y + direction * 7
-                p.setPen(QPen(Qt.GlobalColor.white, 1.4))
-                p.drawLine(first["stem_x"], secondary_y, last["stem_x"], secondary_y)
-
-        # Single short notes retain flags when no neighbouring note can form a beam.
-        for _group_key, beam_notes in beam_groups.items():
-            if len(beam_notes) != 1:
-                continue
-            item = beam_notes[0]
-            end_y = item["y"] + (-31 if item["stem_up"] else 31)
+                if y < top or y > top + 48:
+                    ledger_y = top + 48 - round(note["_step"] / 2) * gap
+                    p.setPen(white)
+                    p.drawLine(x - 11, ledger_y, x + 11, ledger_y)
+                _letter, accidental_note, _octave = note_spelling(int(note["pitch"]))
+                if accidental_note:
+                    p.setFont(QFont("Segoe UI Symbol", 13))
+                    p.setPen(white)
+                    p.drawText(x - 20, y + 5, accidental_note)
+                selected = int(note["_index"]) == self.selected_index
+                color = Qt.GlobalColor.cyan if selected else Qt.GlobalColor.white
+                p.setPen(QPen(color, 2 if selected else 1))
+                p.setBrush(QBrush(color))
+                p.save()
+                p.translate(x, y)
+                p.rotate(-18)
+                p.drawEllipse(-8, -5, 16, 10)
+                p.restore()
+            longest = max(int(n.get("duration", 350)) for n in chord)
+            end_y = stem_y + (-31 if stem_up else 31)
             p.setPen(QPen(Qt.GlobalColor.white, 1.4))
-            p.drawLine(item["stem_x"], item["y"], item["stem_x"], end_y)
-            p.drawLine(item["stem_x"], end_y, item["stem_x"] + (10 if item["stem_up"] else -10), end_y + (7 if item["stem_up"] else -7))
-        # Draw explicit ties above/below the noteheads. Ties are stored as note-index pairs.
+            p.drawLine(stem_x, stem_y, stem_x, end_y)
+            if longest < beat_ms * 0.78:
+                p.drawLine(stem_x, end_y, stem_x + (10 if stem_up else -10), end_y + (7 if stem_up else -7))
+            elif longest >= beat_ms * 3.5:
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                for note in chord:
+                    p.drawEllipse(note["_x"] - 7, note["_y"] - 4, 14, 8)
+
+        # Ties can cross from one system to the next.
         for first_index, second_index in self.ties:
             if not (0 <= first_index < len(self.records) and 0 <= second_index < len(self.records)):
                 continue
-            first_note = self.records[first_index]
-            second_note = self.records[second_index]
+            first_note, second_note = self.records[first_index], self.records[second_index]
             x1, y1 = self._note_screen_position(first_note)
             x2, y2 = self._note_screen_position(second_note)
-            if x2 <= x1:
+            if (y2, x2) <= (y1, x1):
                 continue
-            # Place the tie opposite the stem direction, clear of noteheads.
-            _clef, staff_step = staff_position(int(first_note["pitch"]))
-            stem_up = staff_step <= 2
-            arc_offset = 25 if stem_up else -25
-            endpoint_offset = 2 if stem_up else -2
+            stem_up = staff_position(int(first_note["pitch"]))[1] <= 2
+            arc = 22 if stem_up else -22
             path = QPainterPath()
-            path.moveTo(x1 + 7, y1 + endpoint_offset)
-            path.cubicTo(x1 + (x2 - x1) * 0.28, y1 + arc_offset,
-                         x1 + (x2 - x1) * 0.72, y2 + arc_offset,
-                         x2 - 7, y2 + endpoint_offset)
-            tie_color = Qt.GlobalColor.cyan if self.selected_index in (first_index, second_index) else Qt.GlobalColor.white
+            path.moveTo(x1 + 7, y1 + (2 if stem_up else -2))
+            path.cubicTo(x1 + 45, y1 + arc, x2 - 45, y2 + arc, x2 - 7, y2 + (2 if stem_up else -2))
             p.setBrush(Qt.BrushStyle.NoBrush)
-            p.setPen(QPen(tie_color, 1.8))
+            p.setPen(QPen(Qt.GlobalColor.cyan if self.selected_index in (first_index, second_index) else Qt.GlobalColor.white, 1.8))
             p.drawPath(path)
 
-        # Infer rests from gaps after merging overlapping note activity.
+        # Automatic rests, section markers and sustain pedal markings follow the same wrapped timeline.
         intervals = sorted((int(n["start"]), int(n.get("end") or (n["start"] + n.get("duration", 350)))) for n in self.records)
         merged = []
         for start, end in intervals:
-            if merged and start <= merged[-1][1]: merged[-1] = (merged[-1][0], max(merged[-1][1], end))
-            else: merged.append((start, end))
-        if self.auto_rests and self.origin_ms is not None:
-            p.setPen(white); p.setFont(QFont("Segoe UI Symbol", 18))
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        if self.auto_rests:
+            p.setPen(white)
+            p.setFont(QFont("Segoe UI Symbol", 18))
             for (_, previous_end), (next_start, _) in zip(merged, merged[1:]):
                 gap_ms = next_start - previous_end
-                if gap_ms >= beat_ms * 0.35:
-                    x = 145 + int((previous_end - origin) / 1000 * self.pixels_per_second)
-                    if gap_ms >= beat_ms * 3.5:
-                        rest_symbol = "𝄻"  # whole-measure-length gap
-                    elif gap_ms >= beat_ms * 1.75:
-                        rest_symbol = "𝄼"  # half rest
-                    elif gap_ms >= beat_ms * 0.8:
-                        rest_symbol = "𝄽"  # quarter rest
-                    else:
-                        rest_symbol = "𝄾"  # eighth rest
-                    p.drawText(x, treble_top + 34, rest_symbol)
-        # Recording section markers are labelled vertical guides on the score.
+                if gap_ms < beat_ms * 0.35:
+                    continue
+                x, system, offset = self.score_position(previous_end)
+                symbol = "𝄻" if gap_ms >= beat_ms * 3.5 else "𝄼" if gap_ms >= beat_ms * 1.75 else "𝄽" if gap_ms >= beat_ms * 0.8 else "𝄾"
+                p.drawText(x, offset + 45 + 34, symbol)
         p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
         for marker in self.markers:
-            mx = 145 + int((int(marker.get("time", origin)) - origin) / 1000 * self.pixels_per_second)
+            mx, system, offset = self.score_position(int(marker.get("time", origin)))
             p.setPen(QPen(Qt.GlobalColor.cyan, 1.2, Qt.PenStyle.DashLine))
-            p.drawLine(mx, treble_top - 28, mx, bass_top + 55)
+            p.drawLine(mx, offset + 25, mx, offset + 205)
             p.setPen(QPen(Qt.GlobalColor.cyan, 1))
-            p.drawText(mx + 4, treble_top - 12, str(marker.get("label", "Section")))
+            p.drawText(mx + 4, offset + 35, str(marker.get("label", "Section")))
+        pedal_down = None
+        p.setPen(QPen(Qt.GlobalColor.white, 1.2))
+        p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
+        for pedal in sorted(self.pedals, key=lambda value: value["time"]):
+            x, system, offset = self.score_position(int(pedal["time"]))
+            if pedal["down"]:
+                pedal_down = (x, system, offset)
+                p.drawText(x, offset + 207, "Ped.")
+            else:
+                if pedal_down is not None:
+                    px, psystem, poffset = pedal_down
+                    if psystem == system:
+                        p.drawLine(px + 2, poffset + 212, x - 3, offset + 212)
+                p.drawText(x - 2, offset + 207, "*")
+                pedal_down = None
+        if pedal_down is not None:
+            px, psystem, poffset = pedal_down
+            p.drawLine(px + 2, poffset + 212, min(self.width() - 20, px + 180), poffset + 212)
+        p.end()
+  p.drawText(mx + 4, treble_top - 12, str(marker.get("label", "Section")))
         # Sustain pedal spans are drawn as conventional Ped. and release marks.
         pedal_down = None
         p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
@@ -628,7 +578,7 @@ class MainWindow(QMainWindow):
         self.chord_label = QLabel("Chord recognition: waiting for notes")
         self.chord_label.setObjectName("muted")
         ll.addWidget(self.chord_label)
-        self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll = QScrollArea(); self.scroll.setWidgetResizable(True); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.staff = StaffView(); self.staff.note_selected.connect(self.on_note_selected); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
         self.latest = QLabel("Waiting for MIDI input"); self.latest.setAlignment(Qt.AlignmentFlag.AlignCenter); self.latest.setStyleSheet("font-size:20px;font-weight:600;padding:8px;"); ll.addWidget(self.latest)
         self.event_label = QLabel("Notes received: 0"); self.event_label.setObjectName("muted"); ll.addWidget(self.event_label)
@@ -686,7 +636,11 @@ class MainWindow(QMainWindow):
         elif event.kind in ("sustain_on","sustain_off") and not self.paused: self.staff.add_event(event)
         self.refresh_intelligence_views()
         self.autosave_current_take()
-        self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
+        current_system = self.staff.system_index(event.timestamp_ms) if event.kind == "note_on" else self.staff.system_index(self.last_event_timestamp_ms or 0)
+        if current_system > self.staff.last_auto_scroll_system:
+            self.staff.last_auto_scroll_system = current_system
+            target = max(0, (current_system - 2) * self.staff.SYSTEM_HEIGHT)
+            self.scroll.verticalScrollBar().setValue(target)
     def toggle_recording(self) -> None:
         if self.recording_active or self.count_in_remaining > 0:
             self.count_in_timer.stop()
@@ -971,7 +925,7 @@ class MainWindow(QMainWindow):
         if not item: return
         path=library_dir()/(item.text()+".json")
         try:
-            data=json.loads(path.read_text(encoding="utf-8")); self.current_take_id = None; self.staff.load_data(data); self.refresh_intelligence_views(); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.time_signature=data.get("time_signature","4/4"); self.quantisation=data.get("quantisation","None"); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature); self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.time_signature=self.time_signature; self.staff.quantisation=self.quantisation; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
+            data=json.loads(path.read_text(encoding="utf-8")); self.current_take_id = None; self.staff.load_data(data); self.refresh_intelligence_views(); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.time_signature=data.get("time_signature","4/4"); self.quantisation=data.get("quantisation","None"); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature); self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.time_signature=self.time_signature; self.staff.quantisation=self.quantisation; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.verticalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
         except Exception as exc: QMessageBox.critical(self,"Could not open sheet",str(exc))
     def delete_selected(self) -> None:
         item=self.library_list.currentItem()
