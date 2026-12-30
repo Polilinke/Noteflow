@@ -51,3 +51,14 @@ def test_midi_key_signature_uses_signed_fifths():
     data["key_signature"] = "E♭ major"
     midi = build_midi(data)
     assert b"\\xff\\x59\\x02\\xfd\\x00" in midi
+
+
+def test_musicxml_marks_simultaneous_notes_as_chord_tones():
+    data = dict(SAMPLE)
+    data["notes"] = [
+        {"pitch": 60, "start": 1000, "duration": 500, "velocity": 80},
+        {"pitch": 64, "start": 1000, "duration": 500, "velocity": 80},
+        {"pitch": 67, "start": 1000, "duration": 500, "velocity": 80},
+    ]
+    root = ET.fromstring(build_musicxml(data))
+    assert len(root.findall(".//chord")) == 2
