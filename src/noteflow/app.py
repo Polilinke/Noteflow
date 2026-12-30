@@ -290,20 +290,14 @@ class StaffView(QWidget):
             stem_up = first["stem_up"]
             direction = -1 if stem_up else 1
             beam_y = min(n["y"] for n in beam_notes) - 31 if stem_up else max(n["y"] for n in beam_notes) + 31
-            p.setPen(QPen(Qt.GlobalColor.white, 1.5))
             for item in beam_notes:
+                p.setPen(QPen(Qt.GlobalColor.white, 1.4))
                 p.drawLine(item["stem_x"], item["y"], item["stem_x"], beam_y)
                 for note in item["chord"]:
                     beamed_note_ids.add(note["_note_index"])
-            p.setBrush(QBrush(Qt.GlobalColor.white))
-            p.drawPolygon(
-                __import__("PySide6.QtGui", fromlist=["QPolygonF"]).QPolygonF([
-                    __import__("PySide6.QtCore", fromlist=["QPointF"]).QPointF(first["stem_x"], beam_y),
-                    __import__("PySide6.QtCore", fromlist=["QPointF"]).QPointF(last["stem_x"], beam_y + direction * 5),
-                    __import__("PySide6.QtCore", fromlist=["QPointF"]).QPointF(last["stem_x"], beam_y + direction * 1),
-                    __import__("PySide6.QtCore", fromlist=["QPointF"]).QPointF(first["stem_x"], beam_y + direction * -4),
-                ])
-            )
+            # A thick sloped stroke is the primary beam.
+            p.setPen(QPen(Qt.GlobalColor.white, 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+            p.drawLine(first["stem_x"], beam_y, last["stem_x"], beam_y + direction * 5)
             # A second beam marks sixteenth-note groups when every member is short enough.
             if all(item["duration"] <= beat_ms * 0.40 for item in beam_notes):
                 secondary_y = beam_y + direction * 7
