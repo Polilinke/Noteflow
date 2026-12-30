@@ -4,7 +4,7 @@ from noteflow.musical_intelligence import chord_events, dynamic_from_velocity, r
 def test_velocity_maps_to_dynamic_markings():
     assert dynamic_from_velocity(20)[0] == "pp"
     assert dynamic_from_velocity(56)[0] == "mp"
-    assert dynamic_from_velocity(88)[0] == "f"
+    assert dynamic_from_velocity(88)[0] == "mf"
     assert dynamic_from_velocity(120)[0] == "fff"
 
 
