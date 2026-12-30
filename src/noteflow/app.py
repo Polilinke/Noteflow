@@ -609,12 +609,14 @@ class MainWindow(QMainWindow):
     def refresh_intelligence_views(self) -> None:
         self.piano_roll.set_records(self.staff.records, self.staff.origin_ms)
         recognised = chord_events(self.staff.records)
-        if recognised:
+        if recognised and self.staff.records:
             latest = recognised[-1]
-            symbol, name = dynamic_from_velocity(latest["velocity"])
-            self.chord_label.setText(f"Recognised chord: {latest['label']} · {latest['notes']} notes · average dynamic {symbol} ({name})")
-        else:
-            self.chord_label.setText("Chord recognition: no clear triad or extended chord yet")
+            newest_start = max(int(note.get("start", 0)) for note in self.staff.records)
+            if newest_start - latest["start"] <= 75:
+                symbol, name = dynamic_from_velocity(latest["velocity"])
+                self.chord_label.setText(f"Recognised chord: {latest['label']} · {latest['notes']} notes · average dynamic {symbol} ({name})")
+                return
+        self.chord_label.setText("Chord recognition: no chord in the latest note group")
 
     def connect_device(self) -> None:
         if self.device_box.currentData(): self.worker.send("connect",self.device_box.currentData())
