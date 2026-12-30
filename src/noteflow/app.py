@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
 from noteflow.notation import note_name, note_spelling, staff_position
 from noteflow.musical_intelligence import chord_events, dynamic_from_velocity, close_note_record
+from noteflow.engraving import articulation_glyph, beam_level, duration_kind, dynamic_mark, rest_symbol
 
 def app_data_dir() -> Path:
     path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
@@ -248,11 +249,13 @@ class StaffView(QWidget):
         self.drag_anchor = None
         super().mouseReleaseEvent(event)
 
-    def update_selected_note(self, pitch: int, duration: int) -> None:
+    def update_selected_note(self, pitch: int, duration: int, articulation: str = "None", dynamic: str = "Auto") -> None:
         if self.selected_index is None or not 0 <= self.selected_index < len(self.records):
             return
         self.records[self.selected_index]["pitch"] = max(21, min(108, pitch))
         self.records[self.selected_index]["duration"] = max(50, duration)
+        self.records[self.selected_index]["articulation"] = articulation
+        self.records[self.selected_index]["dynamic"] = dynamic
         if self.records[self.selected_index].get("end") is not None:
             self.records[self.selected_index]["end"] = self.records[self.selected_index]["start"] + self.records[self.selected_index]["duration"]
         self._prune_invalid_ties()
@@ -405,6 +408,22 @@ class StaffView(QWidget):
             y = int(offset + top + 48 - step * gap / 2)
             grouped[(system, x, clef)].append({**note, "_index": index, "_x": x, "_y": y, "_step": step, "_time": start_time})
 
+        # Enforce a small visual gap between distinct onset groups. Timing data
+        # remains untouched; this is a display-only collision-avoidance pass.
+        for system in {key[0] for key in grouped}:
+            onset_x = sorted({key[1] for key in grouped if key[0] == system})
+            adjusted = {}
+            previous = -10_000
+            for original_x in onset_x:
+                adjusted[original_x] = max(original_x, previous + 22)
+                previous = adjusted[original_x]
+            for key in [key for key in grouped if key[0] == system]:
+                new_x = adjusted[key[1]]
+                if new_x != key[1]:
+                    for note in grouped[key]:
+                        note["_x"] = new_x
+                    grouped[(key[0], new_x, key[2])] = grouped.pop(key)
+
         beam_groups: dict[tuple[int, str, int], list[dict]] = defaultdict(list)
         for (system, x, clef), chord in grouped.items():
             offset = system * self.SYSTEM_HEIGHT
@@ -416,35 +435,56 @@ class StaffView(QWidget):
             stem_x = x + (6 if stem_up else -6)
             end_y = stem_y + (-31 if stem_up else 31)
             longest = max(int(note.get("duration", 350)) for note in chord)
+            kind = duration_kind(longest, beat_ms)
+            # Seconds in a chord need offset noteheads to remain individually visible.
+            ordered_chord = sorted(chord, key=lambda note: note["_y"])
+            for chord_index, note in enumerate(ordered_chord):
+                previous_step = ordered_chord[chord_index - 1]["_step"] if chord_index else None
+                next_step = ordered_chord[chord_index + 1]["_step"] if chord_index + 1 < len(ordered_chord) else None
+                note["_draw_x"] = x + (8 if previous_step is not None and abs(note["_step"] - previous_step) == 1 else
+                                       -8 if next_step is not None and abs(note["_step"] - next_step) == 1 else 0)
             for note in chord:
                 y = note["_y"]
+                draw_x = note.get("_draw_x", x)
                 if y < top or y > top + 48:
                     ledger_y = top + 48 - round(note["_step"] / 2) * gap
                     p.setPen(white)
-                    p.drawLine(x - 11, ledger_y, x + 11, ledger_y)
+                    p.drawLine(draw_x - 11, ledger_y, draw_x + 11, ledger_y)
                 _letter, accidental_note, _octave = note_spelling(int(note["pitch"]))
                 if accidental_note:
                     p.setFont(QFont("Segoe UI Symbol", 13))
                     p.setPen(white)
-                    p.drawText(x - 20, y + 5, accidental_note)
+                    p.drawText(draw_x - 20, y + 5, accidental_note)
                 selected = int(note["_index"]) == self.selected_index
                 color = Qt.GlobalColor.cyan if selected else Qt.GlobalColor.white
                 p.setPen(QPen(color, 2 if selected else 1))
                 p.setBrush(QBrush(color))
                 p.save()
-                p.translate(x, y)
+                p.translate(draw_x, y)
                 p.rotate(-18)
+                if kind in ("whole", "half"):
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                else:
+                    p.setBrush(QBrush(color))
                 p.drawEllipse(-8, -5, 16, 10)
                 p.restore()
-            p.setPen(QPen(Qt.GlobalColor.white, 1.4))
-            p.drawLine(stem_x, stem_y, stem_x, end_y)
-            if longest < beat_ms * 0.78:
+                articulation = articulation_glyph(str(note.get("articulation", "None")))
+                if articulation:
+                    p.setFont(QFont("Segoe UI Symbol", 12, QFont.Weight.Bold))
+                    p.setPen(white)
+                    p.drawText(draw_x - 5, y - 12, articulation)
+                explicit_dynamic = str(note.get("dynamic", "Auto"))
+                if explicit_dynamic != "Auto":
+                    p.setFont(QFont("Times New Roman", 12, QFont.Weight.Bold))
+                    p.setPen(white)
+                    p.drawText(draw_x - 10, y + 20, explicit_dynamic)
+            if kind != "whole":
+                p.setPen(QPen(Qt.GlobalColor.white, 1.4))
+                p.drawLine(stem_x, stem_y, stem_x, end_y)
+            level = beam_level(longest, beat_ms)
+            if level:
                 beat_slot = int(max(0, chord[0]["_time"] - origin) // beat_ms)
-                beam_groups[(system, clef, beat_slot)].append({"x": stem_x, "y": end_y, "up": stem_up, "duration": longest})
-            elif longest >= beat_ms * 3.5:
-                p.setBrush(Qt.BrushStyle.NoBrush)
-                for note in chord:
-                    p.drawEllipse(note["_x"] - 7, note["_y"] - 4, 14, 8)
+                beam_groups[(system, clef, beat_slot)].append({"x": stem_x, "y": end_y, "up": stem_up, "duration": longest, "level": level})
 
         # Beam adjacent short notes in the same beat; isolated notes keep flags.
         for beam_group in beam_groups.values():
@@ -453,15 +493,18 @@ class StaffView(QWidget):
                 first, last = beam_group[0], beam_group[-1]
                 p.setPen(QPen(Qt.GlobalColor.white, 5))
                 p.drawLine(first["x"], first["y"], last["x"], last["y"])
-                if any(item["duration"] < beat_ms * 0.38 for item in beam_group):
-                    shift = 7 if first["up"] else -7
+                max_level = max(item["level"] for item in beam_group)
+                for beam_number in range(2, max_level + 1):
+                    shift = (7 if first["up"] else -7) * (beam_number - 1)
                     p.setPen(QPen(Qt.GlobalColor.white, 2))
                     p.drawLine(first["x"], first["y"] + shift, last["x"], last["y"] + shift)
             else:
                 for item in beam_group:
                     direction = 1 if item["up"] else -1
                     p.setPen(QPen(Qt.GlobalColor.white, 1.4))
-                    p.drawLine(item["x"], item["y"], item["x"] + 10, item["y"] + direction * 7)
+                    for flag in range(item["level"]):
+                        shift = (7 if item["up"] else -7) * flag
+                        p.drawLine(item["x"], item["y"] + shift, item["x"] + 10, item["y"] + shift + direction * 7)
 
         for first_index, second_index in self.ties:
             if not (0 <= first_index < len(self.records) and 0 <= second_index < len(self.records)):
@@ -508,8 +551,7 @@ class StaffView(QWidget):
                     continue
                 x, _, offset = self.score_position(previous_end)
                 gap_ms = next_start - previous_end
-                symbol = "𝄻" if gap_ms >= beat_ms * 3.5 else "𝄼" if gap_ms >= beat_ms * 1.75 else "𝄽" if gap_ms >= beat_ms * 0.8 else "𝄾"
-                p.drawText(x, offset + 79, symbol)
+                p.drawText(x, offset + 79, rest_symbol(gap_ms, beat_ms))
 
         p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
         for marker in self.markers:
@@ -615,6 +657,12 @@ class MainWindow(QMainWindow):
         edit_controls.addWidget(QLabel("Duration (ms)"))
         self.edit_duration_box = QSpinBox(); self.edit_duration_box.setRange(50, 10000); self.edit_duration_box.setValue(350)
         edit_controls.addWidget(self.edit_duration_box)
+        edit_controls.addWidget(QLabel("Articulation"))
+        self.articulation_box = QComboBox(); self.articulation_box.addItems(["None", "Staccato", "Accent", "Tenuto", "Marcato"])
+        edit_controls.addWidget(self.articulation_box)
+        edit_controls.addWidget(QLabel("Dynamic"))
+        self.dynamic_box = QComboBox(); self.dynamic_box.addItems(["Auto", "ppp", "pp", "p", "mp", "mf", "f", "ff", "fff"])
+        edit_controls.addWidget(self.dynamic_box)
         self.apply_edit_button = QPushButton("Apply note edit"); self.apply_edit_button.setEnabled(False); self.apply_edit_button.clicked.connect(self.apply_note_edit)
         self.delete_note_button = QPushButton("Delete selected note"); self.delete_note_button.setEnabled(False); self.delete_note_button.clicked.connect(self.delete_selected_note)
         edit_controls.addWidget(self.apply_edit_button); edit_controls.addWidget(self.delete_note_button)
@@ -781,12 +829,17 @@ class MainWindow(QMainWindow):
         if enabled:
             self.edit_pitch_box.setValue(int(note.get("pitch", 60)))
             self.edit_duration_box.setValue(int(note.get("duration", 350)))
+            self.articulation_box.setCurrentText(str(note.get("articulation", "None")))
+            self.dynamic_box.setCurrentText(str(note.get("dynamic", "Auto")))
         else:
             self.edit_pitch_box.setValue(60)
             self.edit_duration_box.setValue(350)
+            self.articulation_box.setCurrentText("None")
+            self.dynamic_box.setCurrentText("Auto")
 
     def apply_note_edit(self) -> None:
-        self.staff.update_selected_note(self.edit_pitch_box.value(), self.edit_duration_box.value())
+        self.staff.update_selected_note(self.edit_pitch_box.value(), self.edit_duration_box.value(),
+                                        self.articulation_box.currentText(), self.dynamic_box.currentText())
         self.autosave_current_take(); self.set_status("Selected note updated.")
 
     def delete_selected_note(self) -> None:
