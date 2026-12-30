@@ -109,16 +109,19 @@ def build_musicxml(data: dict) -> str:
                 if alter: ET.SubElement(pitch, "alter").text = str(alter)
                 ET.SubElement(pitch, "octave").text = str(octave)
                 ET.SubElement(element, "duration").text = str(duration)
-                notations = None
+                tie_types = []
                 for tie_type in ("start", "stop"):
                     if any((a == index if tie_type == "start" else b == index) for a, b in ties):
                         ET.SubElement(element, "tie", type=tie_type)
-                        if notations is None: notations = ET.SubElement(element, "notations")
-                        ET.SubElement(notations, "tied", type=tie_type)
+                        tie_types.append(tie_type)
                 ET.SubElement(element, "voice").text = str(staff_number)
                 ET.SubElement(element, "type").text = _note_type(duration_ms, beat_ms)
                 ET.SubElement(element, "staff").text = str(staff_number)
                 articulation = str(note.get("articulation", "None"))
+                if tie_types or articulation != "None":
+                    notations = ET.SubElement(element, "notations")
+                    for tie_type in tie_types:
+                        ET.SubElement(notations, "tied", type=tie_type)
                 if articulation != "None":
                     if notations is None: notations = ET.SubElement(element, "notations")
                     arts = ET.SubElement(notations, "articulations")
