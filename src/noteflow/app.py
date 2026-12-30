@@ -325,7 +325,15 @@ class StaffView(QWidget):
                 gap_ms = next_start - previous_end
                 if gap_ms >= beat_ms * 0.35:
                     x = 145 + int((previous_end - origin) / 1000 * self.pixels_per_second)
-                    p.drawText(x, treble_top + 34, "𝄾" if gap_ms < beat_ms * 0.9 else ("𝄽" if gap_ms < beat_ms * 1.8 else "𝄼"))
+                    if gap_ms >= beat_ms * 3.5:
+                        rest_symbol = "𝄻"  # whole-measure-length gap
+                    elif gap_ms >= beat_ms * 1.75:
+                        rest_symbol = "𝄼"  # half rest
+                    elif gap_ms >= beat_ms * 0.8:
+                        rest_symbol = "𝄽"  # quarter rest
+                    else:
+                        rest_symbol = "𝄾"  # eighth rest
+                    p.drawText(x, treble_top + 34, rest_symbol)
         # Sustain pedal spans are drawn as conventional Ped. and release marks.
         pedal_down = None
         p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
