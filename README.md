@@ -55,7 +55,7 @@ BLE-MIDI uses the MIDI Bluetooth SIG GATT service UUID `03B80E5A-EDE8-4B33-A751-
 ## Notation engraving
 
 - Note values are classified from the recorded duration and current tempo, with whole, half, quarter, eighth, sixteenth, and thirty-second note handling.
-- Beam and flag counts follow the inferred note value; grouped short notes share primary and secondary/tertiary beams where appropriate.
+- Beam and flag counts follow the inferred note value; grouped short notes share primary and secondary/tertiary beams where appropriate. Compound 6/8, 9/8, and 12/8 grouping uses dotted-quarter beats.
 - The score applies display-only spacing between crowded onsets. Raw MIDI timestamps and piano-roll timing are not changed.
 - Chord seconds receive offset noteheads so adjacent pitches remain readable.
 - Select a note and use the editor controls to add staccato, accent, tenuto, or marcato articulation, and an explicit ppp–fff dynamic marking. Auto dynamics remain based on MIDI velocity.
