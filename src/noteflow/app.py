@@ -19,11 +19,74 @@ from PySide6.QtWidgets import (
 
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
 from noteflow.notation import note_name, note_spelling, staff_position
+from noteflow.musical_intelligence import chord_events, dynamic_from_velocity
 
 def library_dir() -> Path:
     path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / "Sheets"
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+class PianoRollView(QWidget):
+    """Velocity-aware piano-roll companion sharing the score's original MIDI timing."""
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[dict] = []
+        self.origin_ms = 0
+        self.pixels_per_second = 120.0
+        self.setMinimumHeight(520)
+        self.setMinimumWidth(1500)
+        self.setStyleSheet("background:#000;")
+
+    def set_records(self, records: list[dict], origin_ms: int | None) -> None:
+        self.records = [dict(note) for note in records]
+        self.origin_ms = int(origin_ms or 0)
+        last = max([int(n.get("start", 0)) + int(n.get("duration", 350)) for n in self.records] + [0])
+        self.setMinimumWidth(max(1500, 180 + int(max(0, last - self.origin_ms) / 1000 * self.pixels_per_second) + 100))
+        self.update()
+
+    def paintEvent(self, _event) -> None:
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.fillRect(self.rect(), Qt.GlobalColor.black)
+        left, top, row_height = 100, 35, 8
+        p.setFont(QFont("Segoe UI", 8))
+        p.setPen(QPen(Qt.GlobalColor.gray, 1))
+        for midi in range(108, 20, -1):
+            y = top + (108 - midi) * row_height
+            pc = midi % 12
+            if pc in (1, 3, 6, 8, 10):
+                p.fillRect(left, y, self.width() - left, row_height, Qt.GlobalColor.darkGray)
+            if midi % 12 == 0:
+                p.setPen(QPen(Qt.GlobalColor.gray, 1))
+                p.drawText(18, y + 7, note_name(midi))
+                p.drawLine(left, y + row_height, self.width(), y + row_height)
+            else:
+                p.setPen(QPen(Qt.GlobalColor.darkGray, 0.5))
+                p.drawLine(left, y + row_height, self.width(), y + row_height)
+        last = max([int(n.get("start", 0)) + int(n.get("duration", 350)) for n in self.records] + [self.origin_ms + 1000])
+        for second in range(0, max(2, int((last - self.origin_ms) / 1000) + 2)):
+            x = left + int(second * self.pixels_per_second)
+            p.setPen(QPen(Qt.GlobalColor.gray, 0.8))
+            p.drawLine(x, top, x, top + 88 * row_height)
+            p.drawText(x + 3, 20, f"{second}s")
+        for note in self.records:
+            start = int(note.get("start", self.origin_ms))
+            duration = max(60, int(note.get("duration", 350)))
+            x = left + int((start - self.origin_ms) / 1000 * self.pixels_per_second)
+            width = max(5, int(duration / 1000 * self.pixels_per_second))
+            y = top + (108 - int(note.get("pitch", 60))) * row_height + 1
+            velocity = max(1, min(127, int(note.get("velocity", 64))))
+            # Brighter/stronger bars represent higher MIDI velocity; labels remain textual.
+            shade = 55 + int(velocity * 1.5)
+            p.setPen(QPen(Qt.GlobalColor.cyan, 1))
+            p.setBrush(QBrush(Qt.GlobalColor.cyan))
+            p.drawRoundedRect(x, y, width, row_height - 2, 2, 2)
+            if width > 48:
+                p.setPen(QPen(Qt.GlobalColor.white, 1))
+                p.drawText(x + 3, y + 7, f"{note_name(int(note.get('pitch', 60)))} · {velocity}")
+        p.end()
+
 
 class StaffView(QWidget):
     note_selected = Signal(int, object)
@@ -525,6 +588,11 @@ class MainWindow(QMainWindow):
         self.remove_tie_button = QPushButton("Remove tie"); self.remove_tie_button.setEnabled(False); self.remove_tie_button.clicked.connect(self.remove_selected_tie)
         edit_controls.addWidget(self.tie_button); edit_controls.addWidget(self.remove_tie_button); edit_controls.addStretch(1)
         ll.addLayout(edit_controls)
+        self.piano_roll = PianoRollView()
+        self.tabs.addTab(self.piano_roll, "Piano roll")
+        self.chord_label = QLabel("Chord recognition: waiting for notes")
+        self.chord_label.setObjectName("muted")
+        ll.addWidget(self.chord_label)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.staff = StaffView(); self.staff.note_selected.connect(self.on_note_selected); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
         self.latest = QLabel("Waiting for MIDI input"); self.latest.setAlignment(Qt.AlignmentFlag.AlignCenter); self.latest.setStyleSheet("font-size:20px;font-weight:600;padding:8px;"); ll.addWidget(self.latest)
@@ -537,6 +605,16 @@ class MainWindow(QMainWindow):
         row = QHBoxLayout(); refresh = QPushButton("Refresh library"); refresh.clicked.connect(self.refresh_library); open_btn = QPushButton("Open selected"); open_btn.clicked.connect(self.open_selected); delete_btn = QPushButton("Delete selected"); delete_btn.clicked.connect(self.delete_selected)
         row.addWidget(refresh); row.addWidget(open_btn); row.addWidget(delete_btn); bl.addLayout(row); self.tabs.addTab(library,"Sheet library")
         self.setCentralWidget(root); self.refresh_library()
+
+    def refresh_intelligence_views(self) -> None:
+        self.piano_roll.set_records(self.staff.records, self.staff.origin_ms)
+        recognised = chord_events(self.staff.records)
+        if recognised:
+            latest = recognised[-1]
+            symbol, name = dynamic_from_velocity(latest["velocity"])
+            self.chord_label.setText(f"Recognised chord: {latest['label']} · {latest['notes']} notes · average dynamic {symbol} ({name})")
+        else:
+            self.chord_label.setText("Chord recognition: no clear triad or extended chord yet")
 
     def connect_device(self) -> None:
         if self.device_box.currentData(): self.worker.send("connect",self.device_box.currentData())
@@ -553,10 +631,14 @@ class MainWindow(QMainWindow):
         elif event.kind == "sustain_off": self.pedal_label.setText("Sustain pedal: released")
         elif event.kind == "note_on":
             if self.paused: return
-            self.count += 1; self.latest.setText(f"{note_name(event.note)} · velocity {event.velocity}"); self.event_label.setText(f"Notes received: {self.count}")
+            self.count += 1
+            dynamic_symbol, dynamic_name = dynamic_from_velocity(event.velocity)
+            self.latest.setText(f"{note_name(event.note)} · velocity {event.velocity} · {dynamic_symbol} ({dynamic_name})")
+            self.event_label.setText(f"Notes received: {self.count}")
             self.pending.setdefault((event.channel,event.note),[]).append(len(self.staff.records)); self.staff.add_event(event)
         elif event.kind == "note_off" and not self.paused: self.staff.add_event(event)
         elif event.kind in ("sustain_on","sustain_off") and not self.paused: self.staff.add_event(event)
+        self.refresh_intelligence_views()
         self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
     def toggle_recording(self) -> None:
         if self.recording_active or self.count_in_remaining > 0:
@@ -624,6 +706,7 @@ class MainWindow(QMainWindow):
         self.recording_time_label.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
 
     def on_note_selected(self, index: int, note: dict) -> None:
+        self.refresh_intelligence_views()
         enabled = index >= 0 and bool(note)
         self.apply_edit_button.setEnabled(enabled)
         self.delete_note_button.setEnabled(enabled)
@@ -694,7 +777,7 @@ class MainWindow(QMainWindow):
         if self.staff.records or self.staff.pedals:
             answer = QMessageBox.question(self,"New sheet","Start a new sheet? Save the current one first if you want to keep it.")
             if answer != QMessageBox.StandardButton.Yes: return
-        self.staff.clear(); self.count=0; self.event_label.setText("Notes received: 0"); self.latest.setText("Waiting for MIDI input")
+        self.staff.clear(); self.refresh_intelligence_views(); self.count=0; self.event_label.setText("Notes received: 0"); self.latest.setText("Waiting for MIDI input")
     def save_sheet(self) -> None:
         if not self.staff.records and not self.staff.pedals:
             QMessageBox.information(self,"Nothing to save","Play something first, then save the sheet."); return
@@ -715,7 +798,7 @@ class MainWindow(QMainWindow):
         if not item: return
         path=library_dir()/(item.text()+".json")
         try:
-            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.time_signature=data.get("time_signature","4/4"); self.quantisation=data.get("quantisation","None"); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature); self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.time_signature=self.time_signature; self.staff.quantisation=self.quantisation; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
+            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.refresh_intelligence_views(); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.time_signature=data.get("time_signature","4/4"); self.quantisation=data.get("quantisation","None"); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature); self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.time_signature=self.time_signature; self.staff.quantisation=self.quantisation; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
         except Exception as exc: QMessageBox.critical(self,"Could not open sheet",str(exc))
     def delete_selected(self) -> None:
         item=self.library_list.currentItem()
