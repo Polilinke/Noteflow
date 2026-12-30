@@ -223,16 +223,35 @@ class StaffView(QWidget):
             display_start = snapped(int(note["start"]))
             x = 145 + int((display_start - origin) / 1000 * self.pixels_per_second)
             grouped[x].append({**note, "_note_index": note_index, "_display_duration": max(1, snapped(int(note.get("start", 0) + note.get("duration", 350))) - display_start) if quantise_step else int(note.get("duration", 350))})
+        # Build notehead entries first so simultaneous notes can share a stem and
+        # neighbouring short notes can be beamed together by beat and staff.
+        entries = []
         for x, chord in grouped.items():
             for note in chord:
                 clef, step = staff_position(int(note["pitch"]))
                 base = treble_top + 48 if clef == "treble" else bass_top + 48
                 y = int(base - step * (gap / 2))
-                # Ledger lines above/below staff where required.
+                entries.append({**note, "_x": x, "_y": y, "_clef": clef, "_step": step})
+        chord_groups: dict[tuple[int, str], list[dict]] = defaultdict(list)
+        for note in entries:
+            chord_groups[(note["_x"], note["_clef"])].append(note)
+
+        beam_groups: dict[tuple[int, str, bool], list[dict]] = defaultdict(list)
+        stem_info = {}
+        for (x, clef), chord in chord_groups.items():
+            # A chord receives one stem, placed according to its average staff position.
+            average_step = sum(n["_step"] for n in chord) / len(chord)
+            stem_up = average_step <= 2
+            y_values = [n["_y"] for n in chord]
+            stem_note = min(chord, key=lambda n: n["_y"]) if stem_up else max(chord, key=lambda n: n["_y"])
+            stem_y = stem_note["_y"] - 3 if stem_up else stem_note["_y"] + 3
+            stem_x = x + (6 if stem_up else -6)
+            for note in chord:
+                y = note["_y"]
                 if y < (treble_top if clef == "treble" else bass_top) or y > (treble_top + 48 if clef == "treble" else bass_top + 48):
-                    ledger_y = base - round(step / 2) * gap
+                    ledger_y = (treble_top + 48 if clef == "treble" else bass_top + 48) - round(note["_step"] / 2) * gap
                     p.setPen(white); p.drawLine(x - 11, ledger_y, x + 11, ledger_y)
-                letter, accidental, octave = note_spelling(int(note["pitch"]))
+                _letter, accidental, _octave = note_spelling(int(note["pitch"]))
                 if accidental:
                     p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Segoe UI Symbol", 13))
                     p.drawText(x - 20, y + 5, accidental)
@@ -240,18 +259,66 @@ class StaffView(QWidget):
                 note_color = Qt.GlobalColor.cyan if is_selected else Qt.GlobalColor.white
                 p.setPen(QPen(note_color, 2 if is_selected else 1)); p.setBrush(QBrush(note_color))
                 p.save(); p.translate(x, y); p.rotate(-18); p.drawEllipse(-8, -5, 16, 10); p.restore()
-                # Stem direction and duration flag.
+            # Use duration and beat position to identify eighth/sixteenth-note groups.
+            longest_duration = max(int(n.get("_display_duration", n.get("duration", 350))) for n in chord)
+            beat_index = int(round((x - 145) / max(1, beat_ms / 1000 * self.pixels_per_second)))
+            beamable = beat_ms * 0.20 <= longest_duration <= beat_ms * 0.78
+            if beamable:
+                beam_groups[(beat_index, clef, stem_up)].append({
+                    "x": x, "y": stem_y, "stem_x": stem_x, "stem_up": stem_up,
+                    "duration": longest_duration, "chord": chord,
+                })
+            else:
+                end_y = stem_y + (-31 if stem_up else 31)
+                p.setPen(QPen(Qt.GlobalColor.white, 1.4)); p.drawLine(stem_x, stem_y, stem_x, end_y)
+                if longest_duration < beat_ms * 0.48:
+                    p.drawLine(stem_x, end_y, stem_x + (10 if stem_up else -10), end_y + (7 if stem_up else -7))
+                elif longest_duration >= beat_ms * 3.5:
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    for note in chord:
+                        p.drawEllipse(note["_x"] - 7, note["_y"] - 4, 14, 8)
+
+        # Draw connected beams for adjacent eighth/sixteenth notes in the same beat.
+        beamed_note_ids = set()
+        for _group_key, beam_notes in beam_groups.items():
+            beam_notes.sort(key=lambda item: item["x"])
+            if len(beam_notes) < 2:
+                continue
+            first, last = beam_notes[0], beam_notes[-1]
+            if last["x"] - first["x"] > self.PAGE_WIDTH - 180:
+                continue
+            stem_up = first["stem_up"]
+            direction = -1 if stem_up else 1
+            beam_y = min(n["y"] for n in beam_notes) - 31 if stem_up else max(n["y"] for n in beam_notes) + 31
+            p.setPen(QPen(Qt.GlobalColor.white, 1.5))
+            for item in beam_notes:
+                p.drawLine(item["stem_x"], item["y"], item["stem_x"], beam_y)
+                for note in item["chord"]:
+                    beamed_note_ids.add(note["_note_index"])
+            p.setBrush(QBrush(Qt.GlobalColor.white))
+            p.drawPolygon(
+                __import__("PySide6.QtGui", fromlist=["QPolygonF"]).QPolygonF([
+                    __import__("PySide6.QtCore", fromlist=["QPointF"]).QPointF(first["stem_x"], beam_y),
+                    __import__("PySide6.QtCore", fromlist=["QPointF"]).QPointF(last["stem_x"], beam_y + direction * 5),
+                    __import__("PySide6.QtCore", fromlist=["QPointF"]).QPointF(last["stem_x"], beam_y + direction * 1),
+                    __import__("PySide6.QtCore", fromlist=["QPointF"]).QPointF(first["stem_x"], beam_y + direction * -4),
+                ])
+            )
+            # A second beam marks sixteenth-note groups when every member is short enough.
+            if all(item["duration"] <= beat_ms * 0.40 for item in beam_notes):
+                secondary_y = beam_y + direction * 7
                 p.setPen(QPen(Qt.GlobalColor.white, 1.4))
-                stem_up = step <= 2
-                sx = x + (6 if stem_up else -6)
-                sy = y - 3 if stem_up else y + 3
-                ey = sy - 31 if stem_up else sy + 31
-                p.drawLine(sx, sy, sx, ey)
-                dur = max(90, int(note.get("_display_duration", note.get("duration", 350))))
-                if dur < 260:
-                    p.drawLine(sx, ey, sx + (10 if stem_up else -10), ey + (7 if stem_up else -7))
-                elif dur >= 850:
-                    p.setBrush(Qt.BrushStyle.NoBrush); p.drawEllipse(x - 7, y - 4, 14, 8)
+                p.drawLine(first["stem_x"], secondary_y, last["stem_x"], secondary_y)
+
+        # Single short notes retain flags when no neighbouring note can form a beam.
+        for _group_key, beam_notes in beam_groups.items():
+            if len(beam_notes) != 1:
+                continue
+            item = beam_notes[0]
+            end_y = item["y"] + (-31 if item["stem_up"] else 31)
+            p.setPen(QPen(Qt.GlobalColor.white, 1.4))
+            p.drawLine(item["stem_x"], item["y"], item["stem_x"], end_y)
+            p.drawLine(item["stem_x"], end_y, item["stem_x"] + (10 if item["stem_up"] else -10), end_y + (7 if item["stem_up"] else -7))
         # Infer rests from gaps after merging overlapping note activity.
         intervals = sorted((int(n["start"]), int(n.get("end") or (n["start"] + n.get("duration", 350)))) for n in self.records)
         merged = []
