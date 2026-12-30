@@ -205,6 +205,21 @@ class StaffView(QWidget):
         if step:
             start = origin + int(round((start - origin) / step) * step)
         x, system, offset = self.score_position(start)
+        # Match the collision-avoidance spacing used by paintEvent so selection
+        # hit-testing and tie endpoints stay aligned with the visible noteheads.
+        onset_times = sorted({
+            origin + int(round((int(item["start"]) - origin) / step) * step) if step else int(item["start"])
+            for item in self.records
+            if self.system_index(origin + int(round((int(item["start"]) - origin) / step) * step) if step else int(item["start"])) == system
+        })
+        previous = -10_000
+        for onset in onset_times:
+            original_x = self.score_position(onset)[0]
+            adjusted_x = max(original_x, previous + 22)
+            if onset == start:
+                x = adjusted_x
+                break
+            previous = adjusted_x
         clef, staff_step = staff_position(int(note["pitch"]))
         top = 45 if clef == "treble" else 145
         return x, int(offset + top + 48 - staff_step * 6)
@@ -410,6 +425,16 @@ class StaffView(QWidget):
 
         # Enforce a small visual gap between distinct onset groups. Timing data
         # remains untouched; this is a display-only collision-avoidance pass.
+        dynamic_changes: set[int] = set()
+        previous_dynamic: dict[int, str] = {}
+        for note_index, note in sorted(enumerate(self.records), key=lambda pair: int(pair[1].get("start", 0))):
+            note_time = snapped(int(note["start"]))
+            note_system = self.system_index(note_time)
+            mark = dynamic_mark(int(note.get("velocity", 64)), str(note.get("dynamic", "Auto")))
+            if str(note.get("dynamic", "Auto")) != "Auto" or previous_dynamic.get(note_system) != mark:
+                dynamic_changes.add(note_index)
+            previous_dynamic[note_system] = mark
+
         spaced_groups: dict[tuple[int, int, str], list[dict]] = {}
         for system in {key[0] for key in grouped}:
             onset_x = sorted({key[1] for key in grouped if key[0] == system})
@@ -477,11 +502,11 @@ class StaffView(QWidget):
                     p.setFont(QFont("Segoe UI Symbol", 12, QFont.Weight.Bold))
                     p.setPen(white)
                     p.drawText(draw_x - 5, y - 12, articulation)
-                explicit_dynamic = str(note.get("dynamic", "Auto"))
-                if explicit_dynamic != "Auto":
+                if int(note["_index"]) in dynamic_changes:
                     p.setFont(QFont("Times New Roman", 12, QFont.Weight.Bold))
                     p.setPen(white)
-                    p.drawText(draw_x - 10, y + 20, explicit_dynamic)
+                    p.drawText(draw_x - 10, y + 20,
+                               dynamic_mark(int(note.get("velocity", 64)), str(note.get("dynamic", "Auto"))))
             if kind != "whole":
                 p.setPen(QPen(Qt.GlobalColor.white, 1.4))
                 p.drawLine(stem_x, stem_y, stem_x, end_y)
