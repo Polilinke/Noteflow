@@ -395,13 +395,16 @@ class StaffView(QWidget):
             x2, y2 = self._note_screen_position(second_note)
             if x2 <= x1:
                 continue
-            # Keep the arc clear of stems and noteheads; it naturally crosses bar/page lines.
-            arc_offset = -25
+            # Place the tie opposite the stem direction, clear of noteheads.
+            _clef, staff_step = staff_position(int(first_note["pitch"]))
+            stem_up = staff_step <= 2
+            arc_offset = 25 if stem_up else -25
+            endpoint_offset = 2 if stem_up else -2
             path = QPainterPath()
-            path.moveTo(x1 + 7, y1 - 2)
+            path.moveTo(x1 + 7, y1 + endpoint_offset)
             path.cubicTo(x1 + (x2 - x1) * 0.28, y1 + arc_offset,
                          x1 + (x2 - x1) * 0.72, y2 + arc_offset,
-                         x2 - 7, y2 - 2)
+                         x2 - 7, y2 + endpoint_offset)
             tie_color = Qt.GlobalColor.cyan if self.selected_index in (first_index, second_index) else Qt.GlobalColor.white
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(tie_color, 1.8))
