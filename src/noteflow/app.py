@@ -1,3 +1,152 @@
+"""PySide6 desktop interface for NoteFlow live notation."""
+from __future__ import annotations
+
+import asyncio
+import json
+import traceback
+import time
+from collections import defaultdict
+from dataclasses import asdict
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QThread, Signal, QStandardPaths, QTimer
+from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QAction, QPainterPath
+from PySide6.QtWidgets import (
+    QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
+    QVBoxLayout, QWidget, QScrollArea, QTabWidget, QListWidget, QFileDialog,
+    QMessageBox, QInputDialog, QSpinBox,
+)
+
+from noteflow.ble_midi import BleMidiConnection, MidiEvent
+from noteflow.notation import note_name, note_spelling, staff_position
+
+def library_dir() -> Path:
+    path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / "Sheets"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+class StaffView(QWidget):
+    note_selected = Signal(int, object)
+    """Scrollable black-page grand staff with timed notes and pedal markings."""
+    def __init__(self) -> None:
+        super().__init__()
+        self.setMinimumHeight(410)
+        self.setMinimumWidth(1500)
+        self.records: list[dict] = []
+        self.pedals: list[dict] = []
+        self.ties: list[list[int]] = []
+        self.pending_tie_start: int | None = None
+        self.paused = False
+        self.origin_ms: int | None = None
+        self.pixels_per_second = 120.0
+        self.tempo_bpm = 120
+        self.time_signature = "4/4"
+        self.quantisation = "None"
+        self.key_signature = "C major"
+        self.auto_rests = True
+        self.selected_index: int | None = None
+        self.drag_anchor = None
+        self.setMouseTracking(True)
+        self.setStyleSheet("background:#000;")
+
+    def clear(self) -> None:
+        self.records.clear(); self.pedals.clear(); self.ties.clear(); self.pending_tie_start = None; self.origin_ms = None; self.selected_index = None
+        self.setMinimumWidth(1500); self.update()
+
+    def load_data(self, data: dict) -> None:
+        self.records = list(data.get("notes", []))
+        self.pedals = list(data.get("pedals", []))
+        self.ties = [list(pair) for pair in data.get("ties", []) if isinstance(pair, (list, tuple)) and len(pair) == 2]
+        self.pending_tie_start = None
+        self.tempo_bpm = int(data.get("tempo_bpm", 120))
+        self.time_signature = data.get("time_signature", "4/4")
+        self.quantisation = data.get("quantisation", "None")
+        self.key_signature = data.get("key_signature", "C major")
+        times = [n.get("start", 0) for n in self.records] + [p.get("time", 0) for p in self.pedals]
+        self.origin_ms = min(times) if times else None
+        self._resize_for_content(); self.update()
+
+    PAGE_WIDTH = 1100
+    PAGE_MARGIN = 70
+
+    def _resize_for_content(self) -> None:
+        last = max([n.get("start", 0) + n.get("duration", 350) for n in self.records] + [p.get("time", 0) for p in self.pedals] + [0])
+        content_width = 145 + last / 1000 * self.pixels_per_second + 100
+        page_count = max(1, int((content_width - self.PAGE_MARGIN) // (self.PAGE_WIDTH - self.PAGE_MARGIN)) + 1)
+        self.setMinimumWidth(page_count * self.PAGE_WIDTH)
+
+    def add_event(self, event: MidiEvent) -> None:
+        if event.kind == "sustain_on":
+            self.pedals.append({"time": event.timestamp_ms, "down": True})
+        elif event.kind == "sustain_off":
+            self.pedals.append({"time": event.timestamp_ms, "down": False})
+        elif event.kind == "note_on":
+            self.records.append({"pitch": event.note, "velocity": event.velocity, "start": event.timestamp_ms, "duration": 350, "end": None})
+        elif event.kind == "note_off":
+            for note in reversed(self.records):
+                if note["pitch"] == event.note and note.get("end") is None:
+                    note["end"] = event.timestamp_ms
+                    note["duration"] = max(90, event.timestamp_ms - note["start"])
+                    break
+        if self.origin_ms is None:
+            self.origin_ms = event.timestamp_ms
+        self._resize_for_content(); self.update()
+
+    def _note_screen_position(self, note: dict) -> tuple[int, int]:
+        origin = self.origin_ms or 0
+        beat_ms = 60000 / max(1, self.tempo_bpm)
+        step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}[self.quantisation]
+        start = int(note["start"])
+        if step:
+            start = origin + int(round((start - origin) / step) * step)
+        x = 145 + int((start - origin) / 1000 * self.pixels_per_second)
+        clef, staff_step = staff_position(int(note["pitch"]))
+        top = 70 if clef == "treble" else 220
+        return x, int(top + 48 - staff_step * 6)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        best = None
+        best_distance = 18 ** 2
+        for index, note in enumerate(self.records):
+            x, y = self._note_screen_position(note)
+            distance = (event.position().x() - x) ** 2 + (event.position().y() - y) ** 2
+            if distance < best_distance:
+                best, best_distance = index, distance
+        self.selected_index = best
+        if best is not None:
+            note = self.records[best]
+            self.drag_anchor = (event.position().toPoint(), int(note["start"]), int(note["pitch"]))
+            self.note_selected.emit(best, dict(note))
+        else:
+            self.drag_anchor = None
+            self.note_selected.emit(-1, {})
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.selected_index is None or self.drag_anchor is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        point, original_start, original_pitch = self.drag_anchor
+        dx = event.position().x() - point.x()
+        dy = event.position().y() - point.y()
+        note = self.records[self.selected_index]
+        note["start"] = max(0, original_start + int(dx / self.pixels_per_second * 1000))
+        note["pitch"] = max(21, min(108, original_pitch - int(round(dy / 6))))
+        if note.get("end") is not None:
+            note["end"] = note["start"] + int(note.get("duration", 350))
+        self._prune_invalid_ties()
+        self._resize_for_content()
+        self.note_selected.emit(self.selected_index, dict(note))
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self.drag_anchor = None
+        super().mouseReleaseEvent(event)
+
+    def update_selected_note(self, pitch: int, duration: int) -> None:
+        if self.selected_index is None or not 0 <= self.selected_index < len(self.records):
+            return
         self.records[self.selected_index]["pitch"] = max(21, min(108, pitch))
         self.records[self.selected_index]["duration"] = max(50, duration)
         if self.records[self.selected_index].get("end") is not None:
@@ -121,3 +270,460 @@
             p.drawLine(int(x), treble_top, int(x), bass_top + 48)
             x += max(1, measure_px)
         # Subtle page edges and bottom labels make the page count explicit while scrolling.
+        p.setPen(QPen(Qt.GlobalColor.darkGray, 1, Qt.PenStyle.DashLine))
+        for page in range(1, page_count):
+            edge = page * self.PAGE_WIDTH
+            p.drawLine(edge, 12, edge, 395)
+        p.setPen(QPen(Qt.GlobalColor.gray, 1))
+        p.setFont(QFont("Segoe UI", 8))
+        for page in range(page_count):
+            p.drawText(page * self.PAGE_WIDTH + 22, 402, f"PAGE {page + 1}")
+        key_order = {"C major": ("", 0), "G major": ("♯", 1), "D major": ("♯", 2), "A major": ("♯", 3), "E major": ("♯", 4), "B major": ("♯", 5), "F♯ major": ("♯", 6), "C♯ major": ("♯", 7), "F major": ("♭", 1), "B♭ major": ("♭", 2), "E♭ major": ("♭", 3), "A♭ major": ("♭", 4), "D♭ major": ("♭", 5), "G♭ major": ("♭", 6), "C♭ major": ("♭", 7)}
+        accidental, key_count = key_order.get(self.key_signature, ("", 0))
+        if key_count:
+            p.setFont(QFont("Segoe UI Symbol", 14)); p.setPen(white)
+            positions = [3, 0, 4, 1, 5, 2, 6] if accidental == "♯" else [6, 2, 5, 1, 4, 0, 3]
+            for i in range(key_count):
+                p.drawText(115 + i * 13, int(treble_top + 53 - positions[i] * (gap / 2)), accidental)
+        # Notes at time-proportional horizontal positions; simultaneous notes share x.
+        origin = self.origin_ms or 0
+        grouped: dict[int, list[dict]] = defaultdict(list)
+        quantise_step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}[self.quantisation]
+        def snapped(value: int) -> int:
+            return origin + int(round((value - origin) / quantise_step) * quantise_step) if quantise_step else value
+        for note_index, note in enumerate(self.records):
+            display_start = snapped(int(note["start"]))
+            x = 145 + int((display_start - origin) / 1000 * self.pixels_per_second)
+            grouped[x].append({**note, "_note_index": note_index, "_display_duration": max(1, snapped(int(note.get("start", 0) + note.get("duration", 350))) - display_start) if quantise_step else int(note.get("duration", 350))})
+        # Build notehead entries first so simultaneous notes can share a stem and
+        # neighbouring short notes can be beamed together by beat and staff.
+        entries = []
+        for x, chord in grouped.items():
+            for note in chord:
+                clef, step = staff_position(int(note["pitch"]))
+                base = treble_top + 48 if clef == "treble" else bass_top + 48
+                y = int(base - step * (gap / 2))
+                entries.append({**note, "_x": x, "_y": y, "_clef": clef, "_step": step})
+        chord_groups: dict[tuple[int, str], list[dict]] = defaultdict(list)
+        for note in entries:
+            chord_groups[(note["_x"], note["_clef"])].append(note)
+
+        beam_groups: dict[tuple[int, str, bool], list[dict]] = defaultdict(list)
+        stem_info = {}
+        for (x, clef), chord in chord_groups.items():
+            # A chord receives one stem, placed according to its average staff position.
+            average_step = sum(n["_step"] for n in chord) / len(chord)
+            stem_up = average_step <= 2
+            y_values = [n["_y"] for n in chord]
+            stem_note = min(chord, key=lambda n: n["_y"]) if stem_up else max(chord, key=lambda n: n["_y"])
+            stem_y = stem_note["_y"] - 3 if stem_up else stem_note["_y"] + 3
+            stem_x = x + (6 if stem_up else -6)
+            for note in chord:
+                y = note["_y"]
+                if y < (treble_top if clef == "treble" else bass_top) or y > (treble_top + 48 if clef == "treble" else bass_top + 48):
+                    ledger_y = (treble_top + 48 if clef == "treble" else bass_top + 48) - round(note["_step"] / 2) * gap
+                    p.setPen(white); p.drawLine(x - 11, ledger_y, x + 11, ledger_y)
+                _letter, accidental, _octave = note_spelling(int(note["pitch"]))
+                if accidental:
+                    p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Segoe UI Symbol", 13))
+                    p.drawText(x - 20, y + 5, accidental)
+                is_selected = int(note.get("_note_index", -1)) == self.selected_index
+                note_color = Qt.GlobalColor.cyan if is_selected else Qt.GlobalColor.white
+                p.setPen(QPen(note_color, 2 if is_selected else 1)); p.setBrush(QBrush(note_color))
+                p.save(); p.translate(x, y); p.rotate(-18); p.drawEllipse(-8, -5, 16, 10); p.restore()
+            # Use duration and beat position to identify eighth/sixteenth-note groups.
+            longest_duration = max(int(n.get("_display_duration", n.get("duration", 350))) for n in chord)
+            beat_index = int(round((x - 145) / max(1, beat_ms / 1000 * self.pixels_per_second)))
+            beamable = beat_ms * 0.20 <= longest_duration <= beat_ms * 0.78
+            if beamable:
+                beam_groups[(beat_index, clef, stem_up)].append({
+                    "x": x, "y": stem_y, "stem_x": stem_x, "stem_up": stem_up,
+                    "duration": longest_duration, "chord": chord,
+                })
+            else:
+                end_y = stem_y + (-31 if stem_up else 31)
+                p.setPen(QPen(Qt.GlobalColor.white, 1.4)); p.drawLine(stem_x, stem_y, stem_x, end_y)
+                if longest_duration < beat_ms * 0.48:
+                    p.drawLine(stem_x, end_y, stem_x + (10 if stem_up else -10), end_y + (7 if stem_up else -7))
+                elif longest_duration >= beat_ms * 3.5:
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    for note in chord:
+                        p.drawEllipse(note["_x"] - 7, note["_y"] - 4, 14, 8)
+
+        # Draw connected beams for adjacent eighth/sixteenth notes in the same beat.
+        beamed_note_ids = set()
+        for _group_key, beam_notes in beam_groups.items():
+            beam_notes.sort(key=lambda item: item["x"])
+            if len(beam_notes) < 2:
+                continue
+            first, last = beam_notes[0], beam_notes[-1]
+            if last["x"] - first["x"] > self.PAGE_WIDTH - 180:
+                continue
+            stem_up = first["stem_up"]
+            direction = -1 if stem_up else 1
+            beam_y = min(n["y"] for n in beam_notes) - 31 if stem_up else max(n["y"] for n in beam_notes) + 31
+            for item in beam_notes:
+                p.setPen(QPen(Qt.GlobalColor.white, 1.4))
+                p.drawLine(item["stem_x"], item["y"], item["stem_x"], beam_y)
+                for note in item["chord"]:
+                    beamed_note_ids.add(note["_note_index"])
+            # A thick sloped stroke is the primary beam.
+            p.setPen(QPen(Qt.GlobalColor.white, 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.FlatCap))
+            p.drawLine(first["stem_x"], beam_y, last["stem_x"], beam_y + direction * 5)
+            # A second beam marks sixteenth-note groups when every member is short enough.
+            if all(item["duration"] <= beat_ms * 0.40 for item in beam_notes):
+                secondary_y = beam_y + direction * 7
+                p.setPen(QPen(Qt.GlobalColor.white, 1.4))
+                p.drawLine(first["stem_x"], secondary_y, last["stem_x"], secondary_y)
+
+        # Single short notes retain flags when no neighbouring note can form a beam.
+        for _group_key, beam_notes in beam_groups.items():
+            if len(beam_notes) != 1:
+                continue
+            item = beam_notes[0]
+            end_y = item["y"] + (-31 if item["stem_up"] else 31)
+            p.setPen(QPen(Qt.GlobalColor.white, 1.4))
+            p.drawLine(item["stem_x"], item["y"], item["stem_x"], end_y)
+            p.drawLine(item["stem_x"], end_y, item["stem_x"] + (10 if item["stem_up"] else -10), end_y + (7 if item["stem_up"] else -7))
+        # Draw explicit ties above/below the noteheads. Ties are stored as note-index pairs.
+        for first_index, second_index in self.ties:
+            if not (0 <= first_index < len(self.records) and 0 <= second_index < len(self.records)):
+                continue
+            first_note = self.records[first_index]
+            second_note = self.records[second_index]
+            x1, y1 = self._note_screen_position(first_note)
+            x2, y2 = self._note_screen_position(second_note)
+            if x2 <= x1:
+                continue
+            # Keep the arc clear of stems and noteheads; it naturally crosses bar/page lines.
+            arc_offset = -25
+            path = QPainterPath()
+            path.moveTo(x1 + 7, y1 - 2)
+            path.cubicTo(x1 + (x2 - x1) * 0.28, y1 + arc_offset,
+                         x1 + (x2 - x1) * 0.72, y2 + arc_offset,
+                         x2 - 7, y2 - 2)
+            tie_color = Qt.GlobalColor.cyan if self.selected_index in (first_index, second_index) else Qt.GlobalColor.white
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(tie_color, 1.8))
+            p.drawPath(path)
+
+        # Infer rests from gaps after merging overlapping note activity.
+        intervals = sorted((int(n["start"]), int(n.get("end") or (n["start"] + n.get("duration", 350)))) for n in self.records)
+        merged = []
+        for start, end in intervals:
+            if merged and start <= merged[-1][1]: merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else: merged.append((start, end))
+        if self.auto_rests and self.origin_ms is not None:
+            p.setPen(white); p.setFont(QFont("Segoe UI Symbol", 18))
+            for (_, previous_end), (next_start, _) in zip(merged, merged[1:]):
+                gap_ms = next_start - previous_end
+                if gap_ms >= beat_ms * 0.35:
+                    x = 145 + int((previous_end - origin) / 1000 * self.pixels_per_second)
+                    if gap_ms >= beat_ms * 3.5:
+                        rest_symbol = "𝄻"  # whole-measure-length gap
+                    elif gap_ms >= beat_ms * 1.75:
+                        rest_symbol = "𝄼"  # half rest
+                    elif gap_ms >= beat_ms * 0.8:
+                        rest_symbol = "𝄽"  # quarter rest
+                    else:
+                        rest_symbol = "𝄾"  # eighth rest
+                    p.drawText(x, treble_top + 34, rest_symbol)
+        # Sustain pedal spans are drawn as conventional Ped. and release marks.
+        pedal_down = None
+        p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
+        for pedal in sorted(self.pedals, key=lambda v: v["time"]):
+            x = 145 + int((pedal["time"] - origin) / 1000 * self.pixels_per_second)
+            if pedal["down"]:
+                pedal_down = x; p.drawText(x, 375, "Ped.")
+            else:
+                if pedal_down is not None:
+                    p.drawLine(pedal_down + 2, 380, x - 3, 380)
+                p.drawText(x - 2, 375, "*"); pedal_down = None
+        if pedal_down is not None:
+            p.drawLine(pedal_down + 2, 380, min(self.width() - 20, pedal_down + 180), 380)
+        p.end()
+
+class MidiWorker(QThread):
+    status = Signal(str); devices = Signal(object); note = Signal(object); error = Signal(str)
+    def __init__(self) -> None:
+        super().__init__(); self.loop = None; self.connection = None; self._command = None; self._connect_task = None
+    def run(self) -> None: asyncio.run(self._main())
+    async def _main(self) -> None:
+        self.loop = asyncio.get_running_loop(); self._command = asyncio.Queue()
+        self.connection = BleMidiConnection(self.note.emit, self.status.emit)
+        while True:
+            command, value = await self._command.get()
+            try:
+                if command == "scan":
+                    self.devices.emit(await self.connection.scan()); self.status.emit("Scan complete. Select your RP107 MIDI device.")
+                elif command == "connect":
+                    if self._connect_task and not self._connect_task.done(): self.status.emit("Already connecting or connected.")
+                    else: self._connect_task = asyncio.create_task(self._connect(value))
+                elif command == "disconnect": await self.connection.disconnect()
+                elif command == "stop": await self.connection.disconnect(); break
+            except Exception as exc:
+                traceback.print_exc(); self.error.emit(f"{type(exc).__name__}: {exc}")
+    async def _connect(self, address: str) -> None:
+        try: await self.connection.connect(address)
+        except Exception as exc:
+            print(f"NoteFlow Bluetooth connection error: {type(exc).__name__}: {exc}", flush=True); traceback.print_exc(); self.error.emit(f"{type(exc).__name__}: {exc}")
+    def send(self, command: str, value=None) -> None:
+        if self.loop and self._command: asyncio.run_coroutine_threadsafe(self._command.put((command, value)), self.loop)
+
+class MainWindow(QMainWindow):
+    def __init__(self) -> None:
+        super().__init__(); self.setWindowTitle("NoteFlow — Live Piano Transcription"); self.resize(1250, 820); self.setMinimumSize(900, 620)
+        self.worker = MidiWorker(); self.worker.status.connect(self.set_status); self.worker.devices.connect(self.show_devices); self.worker.note.connect(self.show_note); self.worker.error.connect(self.show_error); self.worker.start()
+        self.paused = False; self.pending: dict[tuple[int, int], list[int]] = {}; self.count = 0
+        self.recording_active = False; self.count_in_remaining = 0; self.recording_started_at: float | None = None
+        self.count_in_timer = QTimer(self); self.count_in_timer.timeout.connect(self.count_in_tick)
+        self.metronome_timer = QTimer(self); self.metronome_timer.timeout.connect(self.metronome_tick)
+        self.elapsed_timer = QTimer(self); self.elapsed_timer.setInterval(250); self.elapsed_timer.timeout.connect(self.update_recording_time)
+        self.tempo_bpm = 120; self.time_signature = "4/4"; self.quantisation = "None"; self.key_signature = "C major"; self.auto_rests = True
+        root = QWidget(); root.setStyleSheet("QWidget{background:#080808;color:#f5f5f5;font-family:'Segoe UI';} QLabel#muted{color:#aaa;} QPushButton,QComboBox,QListWidget{background:#191919;color:#fff;border:1px solid #555;border-radius:6px;padding:8px;} QPushButton:hover{background:#303030;} QTabWidget::pane{border:1px solid #333;}")
+        outer = QVBoxLayout(root); outer.setContentsMargins(22,18,22,18)
+        title = QLabel("NoteFlow"); title.setStyleSheet("font-size:28px;font-weight:700;")
+        outer.addWidget(title); outer.addWidget(QLabel("Live grand-staff transcription · Roland RP107"))
+        self.tabs = QTabWidget(); outer.addWidget(self.tabs, 1)
+        live = QWidget(); ll = QVBoxLayout(live)
+        controls = QHBoxLayout(); self.scan_button = QPushButton("Scan for piano"); self.scan_button.clicked.connect(lambda: self.worker.send("scan"))
+        self.device_box = QComboBox(); self.device_box.setMinimumWidth(260); self.connect_button = QPushButton("Connect"); self.connect_button.clicked.connect(self.connect_device)
+        self.disconnect_button = QPushButton("Disconnect"); self.disconnect_button.clicked.connect(lambda: self.worker.send("disconnect"))
+        self.pause_button = QPushButton("Pause writing"); self.pause_button.clicked.connect(self.toggle_pause)
+        self.tempo_box = QSpinBox(); self.tempo_box.setRange(40, 240); self.tempo_box.setValue(120); self.tempo_box.setSuffix(" BPM"); self.tempo_box.valueChanged.connect(self.set_tempo)
+        self.time_signature_box = QComboBox(); self.time_signature_box.addItems(["2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "9/8", "12/8"]); self.time_signature_box.setCurrentText("4/4"); self.time_signature_box.currentTextChanged.connect(self.set_time_signature)
+        self.quantisation_box = QComboBox(); self.quantisation_box.addItems(["None", "1/4", "1/8", "1/16", "1/32"]); self.quantisation_box.currentTextChanged.connect(self.set_quantisation)
+        self.count_in_box = QComboBox(); self.count_in_box.addItems(["0 bars", "1 bar", "2 bars"]); self.count_in_box.setCurrentText("1 bar")
+        self.metronome_button = QPushButton("Metronome: OFF"); self.metronome_button.setCheckable(True); self.metronome_button.toggled.connect(self.toggle_metronome)
+        self.record_button = QPushButton("Start recording"); self.record_button.clicked.connect(self.toggle_recording)
+        self.recording_time_label = QLabel("00:00"); self.recording_time_label.setMinimumWidth(58)
+        self.rests_button = QPushButton("Auto rests: ON"); self.rests_button.setCheckable(True); self.rests_button.setChecked(True); self.rests_button.toggled.connect(self.set_auto_rests)
+        self.key_box = QComboBox(); self.key_box.addItems(["C major","G major","D major","A major","E major","B major","F♯ major","C♯ major","F major","B♭ major","E♭ major","A♭ major","D♭ major","G♭ major","C♭ major"]); self.key_box.currentTextChanged.connect(self.set_key)
+        self.save_button = QPushButton("Save sheet"); self.save_button.clicked.connect(self.save_sheet)
+        self.new_button = QPushButton("New sheet"); self.new_button.clicked.connect(self.new_sheet)
+        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.tempo_box,self.time_signature_box,self.quantisation_box,self.key_box,self.rests_button,self.save_button,self.new_button): controls.addWidget(w)
+        ll.addLayout(controls)
+        recording_controls = QHBoxLayout()
+        recording_controls.addWidget(QLabel("Count-in")); recording_controls.addWidget(self.count_in_box)
+        recording_controls.addWidget(self.record_button); recording_controls.addWidget(QLabel("Elapsed")); recording_controls.addWidget(self.recording_time_label)
+        recording_controls.addWidget(self.metronome_button); recording_controls.addStretch(1)
+        ll.addLayout(recording_controls)
+        edit_controls = QHBoxLayout()
+        edit_controls.addWidget(QLabel("Selected note · MIDI pitch"))
+        self.edit_pitch_box = QSpinBox(); self.edit_pitch_box.setRange(21, 108); self.edit_pitch_box.setValue(60)
+        edit_controls.addWidget(self.edit_pitch_box)
+        edit_controls.addWidget(QLabel("Duration (ms)"))
+        self.edit_duration_box = QSpinBox(); self.edit_duration_box.setRange(50, 10000); self.edit_duration_box.setValue(350)
+        edit_controls.addWidget(self.edit_duration_box)
+        self.apply_edit_button = QPushButton("Apply note edit"); self.apply_edit_button.setEnabled(False); self.apply_edit_button.clicked.connect(self.apply_note_edit)
+        self.delete_note_button = QPushButton("Delete selected note"); self.delete_note_button.setEnabled(False); self.delete_note_button.clicked.connect(self.delete_selected_note)
+        edit_controls.addWidget(self.apply_edit_button); edit_controls.addWidget(self.delete_note_button)
+        self.tie_button = QPushButton("Start tie"); self.tie_button.setEnabled(False); self.tie_button.clicked.connect(self.toggle_tie)
+        self.remove_tie_button = QPushButton("Remove tie"); self.remove_tie_button.setEnabled(False); self.remove_tie_button.clicked.connect(self.remove_selected_tie)
+        edit_controls.addWidget(self.tie_button); edit_controls.addWidget(self.remove_tie_button); edit_controls.addStretch(1)
+        ll.addLayout(edit_controls)
+        self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.staff = StaffView(); self.staff.note_selected.connect(self.on_note_selected); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
+        self.latest = QLabel("Waiting for MIDI input"); self.latest.setAlignment(Qt.AlignmentFlag.AlignCenter); self.latest.setStyleSheet("font-size:20px;font-weight:600;padding:8px;"); ll.addWidget(self.latest)
+        self.event_label = QLabel("Notes received: 0"); self.event_label.setObjectName("muted"); ll.addWidget(self.event_label)
+        self.pedal_label = QLabel("Sustain pedal: released"); self.pedal_label.setObjectName("muted"); ll.addWidget(self.pedal_label)
+        self.status_label = QLabel("Ready · Turn on Bluetooth, then scan for your RP107."); self.status_label.setObjectName("muted"); ll.addWidget(self.status_label)
+        self.tabs.addTab(live,"Live transcription")
+        library = QWidget(); bl = QVBoxLayout(library); bl.addWidget(QLabel("Saved sheet music"))
+        self.library_list = QListWidget(); bl.addWidget(self.library_list,1)
+        row = QHBoxLayout(); refresh = QPushButton("Refresh library"); refresh.clicked.connect(self.refresh_library); open_btn = QPushButton("Open selected"); open_btn.clicked.connect(self.open_selected); delete_btn = QPushButton("Delete selected"); delete_btn.clicked.connect(self.delete_selected)
+        row.addWidget(refresh); row.addWidget(open_btn); row.addWidget(delete_btn); bl.addLayout(row); self.tabs.addTab(library,"Sheet library")
+        self.setCentralWidget(root); self.refresh_library()
+
+    def connect_device(self) -> None:
+        if self.device_box.currentData(): self.worker.send("connect",self.device_box.currentData())
+    def show_devices(self, devices) -> None:
+        self.device_box.clear()
+        for name,address in devices: self.device_box.addItem(f"{name} · {address}",address)
+        if not devices: self.set_status("No matching device found. Wake the piano and scan again.")
+    def show_note(self, event: MidiEvent) -> None:
+        if not self.recording_active or self.count_in_remaining > 0:
+            if event.kind in ("sustain_on", "sustain_off"):
+                self.pedal_label.setText("Sustain pedal: pressed" if event.kind == "sustain_on" else "Sustain pedal: released")
+            return
+        if event.kind == "sustain_on": self.pedal_label.setText("Sustain pedal: pressed")
+        elif event.kind == "sustain_off": self.pedal_label.setText("Sustain pedal: released")
+        elif event.kind == "note_on":
+            if self.paused: return
+            self.count += 1; self.latest.setText(f"{note_name(event.note)} · velocity {event.velocity}"); self.event_label.setText(f"Notes received: {self.count}")
+            self.pending.setdefault((event.channel,event.note),[]).append(len(self.staff.records)); self.staff.add_event(event)
+        elif event.kind == "note_off" and not self.paused: self.staff.add_event(event)
+        elif event.kind in ("sustain_on","sustain_off") and not self.paused: self.staff.add_event(event)
+        self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
+    def toggle_recording(self) -> None:
+        if self.recording_active or self.count_in_remaining > 0:
+            self.count_in_timer.stop()
+            self.metronome_timer.stop()
+            self.elapsed_timer.stop()
+            self.recording_active = False
+            self.count_in_remaining = 0
+            self.recording_started_at = None
+            self.record_button.setText("Start recording")
+            self.set_status("Recording stopped.")
+            return
+        bars = int(self.count_in_box.currentText().split()[0])
+        numerator, denominator = (int(part) for part in self.time_signature.split("/"))
+        beats_per_bar = numerator * 4 / denominator
+        self.count_in_remaining = int(beats_per_bar * bars)
+        if self.count_in_remaining:
+            beat_ms = max(100, int(60000 / self.tempo_bpm))
+            self.record_button.setText(f"Count-in: {self.count_in_remaining}")
+            self.set_status(f"Count-in: {bars} bar(s). Play when recording begins.")
+            QApplication.beep()
+            self.count_in_timer.start(beat_ms)
+        else:
+            self.begin_recording()
+
+    def count_in_tick(self) -> None:
+        self.count_in_remaining -= 1
+        if self.count_in_remaining > 0:
+            self.record_button.setText(f"Count-in: {self.count_in_remaining}")
+            QApplication.beep()
+        else:
+            self.count_in_timer.stop()
+            self.begin_recording()
+
+    def begin_recording(self) -> None:
+        self.recording_active = True
+        self.recording_started_at = time.monotonic()
+        self.record_button.setText("Stop recording")
+        self.recording_time_label.setText("00:00")
+        self.elapsed_timer.start()
+        if self.metronome_button.isChecked():
+            self.start_metronome()
+        self.set_status("Recording — play your piano.")
+
+    def toggle_metronome(self, enabled: bool) -> None:
+        self.metronome_button.setText("Metronome: ON" if enabled else "Metronome: OFF")
+        if enabled and self.recording_active:
+            self.start_metronome()
+        else:
+            self.metronome_timer.stop()
+
+    def start_metronome(self) -> None:
+        beat_ms = max(100, int(60000 / self.tempo_bpm))
+        self.metronome_timer.start(beat_ms)
+        QApplication.beep()
+
+    def metronome_tick(self) -> None:
+        if self.recording_active and not self.paused:
+            QApplication.beep()
+
+    def update_recording_time(self) -> None:
+        if self.recording_started_at is None:
+            return
+        seconds = int(time.monotonic() - self.recording_started_at)
+        self.recording_time_label.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
+
+    def on_note_selected(self, index: int, note: dict) -> None:
+        enabled = index >= 0 and bool(note)
+        self.apply_edit_button.setEnabled(enabled)
+        self.delete_note_button.setEnabled(enabled)
+        self.tie_button.setEnabled(enabled or self.staff.pending_tie_start is not None)
+        self.remove_tie_button.setEnabled(enabled and any(index in pair for pair in self.staff.ties for index in [self.staff.selected_index]))
+        if self.staff.pending_tie_start is not None:
+            self.tie_button.setText("Finish tie")
+        else:
+            self.tie_button.setText("Start tie")
+        if enabled:
+            self.edit_pitch_box.setValue(int(note.get("pitch", 60)))
+            self.edit_duration_box.setValue(int(note.get("duration", 350)))
+        else:
+            self.edit_pitch_box.setValue(60)
+            self.edit_duration_box.setValue(350)
+
+    def apply_note_edit(self) -> None:
+        self.staff.update_selected_note(self.edit_pitch_box.value(), self.edit_duration_box.value())
+        self.set_status("Selected note updated.")
+
+    def delete_selected_note(self) -> None:
+        self.staff.delete_selected_note()
+        self.set_status("Selected note deleted.")
+
+    def toggle_tie(self) -> None:
+        if self.staff.pending_tie_start is None:
+            if self.staff.start_tie():
+                self.tie_button.setText("Finish tie")
+                self.set_status("First note selected for tie. Now select the next note.")
+            return
+        success, message = self.staff.finish_tie()
+        if success:
+            self.tie_button.setText("Start tie")
+            self.set_status(message)
+        else:
+            self.set_status(message)
+        self.on_note_selected(self.staff.selected_index if self.staff.selected_index is not None else -1,
+                              dict(self.staff.records[self.staff.selected_index]) if self.staff.selected_index is not None else {})
+
+    def remove_selected_tie(self) -> None:
+        if self.staff.remove_tie_for_selected_note():
+            self.set_status("Tie removed.")
+        else:
+            self.set_status("The selected note has no tie to remove.")
+        self.on_note_selected(self.staff.selected_index if self.staff.selected_index is not None else -1,
+                              dict(self.staff.records[self.staff.selected_index]) if self.staff.selected_index is not None else {})
+
+    def set_tempo(self, value: int) -> None:
+        self.tempo_bpm = value; self.staff.tempo_bpm = value; self.staff.update()
+        if self.recording_active and self.metronome_timer.isActive(): self.metronome_timer.start(max(100, int(60000 / value)))
+        if self.count_in_timer.isActive(): self.count_in_timer.start(max(100, int(60000 / value)))
+    def set_time_signature(self, value: str) -> None:
+        self.time_signature = value; self.staff.time_signature = value; self.staff.update()
+    def set_quantisation(self, value: str) -> None:
+        self.quantisation = value; self.staff.quantisation = value; self.staff.update()
+    def set_key(self, value: str) -> None:
+        self.key_signature = value; self.staff.key_signature = value; self.staff.update()
+    def set_auto_rests(self, enabled: bool) -> None:
+        self.auto_rests = enabled; self.staff.auto_rests = enabled
+        self.rests_button.setText("Auto rests: ON" if enabled else "Auto rests: OFF")
+        self.staff.update()
+    def toggle_pause(self) -> None:
+        self.paused = not self.paused; self.pause_button.setText("Resume writing" if self.paused else "Pause writing"); self.set_status("Writing paused — MIDI remains connected." if self.paused else "Writing resumed.")
+    def set_status(self,message:str) -> None: self.status_label.setText(message)
+    def show_error(self,message:str) -> None: self.set_status(f"Error: {message}")
+    def new_sheet(self) -> None:
+        if self.recording_active or self.count_in_remaining: self.toggle_recording()
+        if self.staff.records or self.staff.pedals:
+            answer = QMessageBox.question(self,"New sheet","Start a new sheet? Save the current one first if you want to keep it.")
+            if answer != QMessageBox.StandardButton.Yes: return
+        self.staff.clear(); self.count=0; self.event_label.setText("Notes received: 0"); self.latest.setText("Waiting for MIDI input")
+    def save_sheet(self) -> None:
+        if not self.staff.records and not self.staff.pedals:
+            QMessageBox.information(self,"Nothing to save","Play something first, then save the sheet."); return
+        name,ok = QInputDialog.getText(self,"Save sheet","Name this recording:")
+        if not ok or not name.strip(): return
+        safe = "".join(c for c in name.strip() if c.isalnum() or c in " -_").strip() or "Untitled"
+        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"ties":self.staff.ties,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"auto_rests":self.auto_rests,"time_signature":self.time_signature,"quantisation":self.quantisation}
+        path=library_dir()/(safe+".json")
+        if path.exists():
+            answer=QMessageBox.question(self,"Replace sheet",f"{safe} already exists. Replace it?")
+            if answer != QMessageBox.StandardButton.Yes: return
+        path.write_text(json.dumps(data,indent=2),encoding="utf-8"); self.refresh_library(); self.set_status(f"Saved '{safe}' to your sheet library.")
+    def refresh_library(self) -> None:
+        self.library_list.clear()
+        for path in sorted(library_dir().glob("*.json"),key=lambda p:p.stat().st_mtime,reverse=True): self.library_list.addItem(path.stem)
+    def open_selected(self) -> None:
+        item=self.library_list.currentItem()
+        if not item: return
+        path=library_dir()/(item.text()+".json")
+        try:
+            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.time_signature=data.get("time_signature","4/4"); self.quantisation=data.get("quantisation","None"); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature); self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.time_signature=self.time_signature; self.staff.quantisation=self.quantisation; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
+        except Exception as exc: QMessageBox.critical(self,"Could not open sheet",str(exc))
+    def delete_selected(self) -> None:
+        item=self.library_list.currentItem()
+        if not item: return
+        path=library_dir()/(item.text()+".json")
+        if QMessageBox.question(self,"Delete sheet",f"Delete '{item.text()}'?") == QMessageBox.StandardButton.Yes: path.unlink(missing_ok=True); self.refresh_library()
+    def closeEvent(self,event) -> None:
+        self.count_in_timer.stop(); self.metronome_timer.stop(); self.elapsed_timer.stop()
+        self.worker.send("stop"); self.worker.wait(2500); super().closeEvent(event)
+
+def main() -> None:
+    app=QApplication([]); window=MainWindow(); window.show(); app.exec()
+
+if __name__ == "__main__": main()
