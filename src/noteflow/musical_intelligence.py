@@ -81,3 +81,19 @@ def chord_events(notes: list[dict], tolerance_ms: int = 75) -> list[dict]:
             result.append({"start": int(group[0].get("start", 0)), "label": label,
                            "notes": len(group), "velocity": round(sum(int(n.get("velocity", 64)) for n in group) / len(group))})
     return result
+
+
+def close_note_record(records: list[dict], channel: int, pitch: int, timestamp_ms: int) -> bool:
+    """Close the oldest open note matching MIDI channel and pitch.
+
+    MIDI note-off messages do not carry a unique note-on identifier. FIFO
+    matching avoids shortening a newer repeated note when same-pitch notes overlap.
+    """
+    for note in records:
+        if (int(note.get("pitch", -1)) == int(pitch)
+                and int(note.get("channel", 0)) == int(channel)
+                and note.get("end") is None):
+            note["end"] = int(timestamp_ms)
+            note["duration"] = max(1, int(timestamp_ms) - int(note["start"]))
+            return True
+    return False
