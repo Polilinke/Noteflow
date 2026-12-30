@@ -52,6 +52,15 @@ Make sure Bluetooth is enabled in Windows. Pair/connect from inside NoteFlow; do
 
 BLE-MIDI uses the MIDI Bluetooth SIG GATT service UUID `03B80E5A-EDE8-4B33-A751-6CE34EC4C700` and characteristic UUID `7772E5DB-3868-4112-A1A9-F2669D106BF3`. NoteFlow scans for BLE peripherals and checks for that service rather than assuming every device named RP107 is a MIDI endpoint.
 
+## Notation engraving
+
+- Note values are classified from the recorded duration and current tempo, with whole, half, quarter, eighth, sixteenth, and thirty-second note handling.
+- Beam and flag counts follow the inferred note value; grouped short notes share primary and secondary/tertiary beams where appropriate.
+- The score applies display-only spacing between crowded onsets. Raw MIDI timestamps and piano-roll timing are not changed.
+- Chord seconds receive offset noteheads so adjacent pitches remain readable.
+- Select a note and use the editor controls to add staccato, accent, tenuto, or marcato articulation, and an explicit ppp–fff dynamic marking. Auto dynamics remain based on MIDI velocity.
+- Automatic rests use the inferred silence length to choose a rest glyph. Rhythm and rest values are estimates until the user edits the score.
+
 ## Transcription reliability work
 
 - Note-on and note-off matching uses both MIDI channel and pitch, so a note-off cannot accidentally close a same-pitch note on another channel.
