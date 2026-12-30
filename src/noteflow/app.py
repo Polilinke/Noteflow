@@ -39,6 +39,7 @@ class StaffView(QWidget):
         self.pixels_per_second = 120.0
         self.tempo_bpm = 120
         self.key_signature = "C major"
+        self.auto_rests = True
         self.setStyleSheet("background:#000;")
 
     def clear(self) -> None:
@@ -144,7 +145,7 @@ class StaffView(QWidget):
         for start, end in intervals:
             if merged and start <= merged[-1][1]: merged[-1] = (merged[-1][0], max(merged[-1][1], end))
             else: merged.append((start, end))
-        if self.origin_ms is not None:
+        if self.auto_rests and self.origin_ms is not None:
             p.setPen(white); p.setFont(QFont("Segoe UI Symbol", 18))
             for (_, previous_end), (next_start, _) in zip(merged, merged[1:]):
                 gap_ms = next_start - previous_end
@@ -200,7 +201,7 @@ class MainWindow(QMainWindow):
         super().__init__(); self.setWindowTitle("NoteFlow — Live Piano Transcription"); self.resize(1250, 820); self.setMinimumSize(900, 620)
         self.worker = MidiWorker(); self.worker.status.connect(self.set_status); self.worker.devices.connect(self.show_devices); self.worker.note.connect(self.show_note); self.worker.error.connect(self.show_error); self.worker.start()
         self.paused = False; self.pending: dict[tuple[int, int], list[int]] = {}; self.count = 0
-        self.tempo_bpm = 120; self.key_signature = "C major"
+        self.tempo_bpm = 120; self.key_signature = "C major"; self.auto_rests = True
         root = QWidget(); root.setStyleSheet("QWidget{background:#080808;color:#f5f5f5;font-family:'Segoe UI';} QLabel#muted{color:#aaa;} QPushButton,QComboBox,QListWidget{background:#191919;color:#fff;border:1px solid #555;border-radius:6px;padding:8px;} QPushButton:hover{background:#303030;} QTabWidget::pane{border:1px solid #333;}")
         outer = QVBoxLayout(root); outer.setContentsMargins(22,18,22,18)
         title = QLabel("NoteFlow"); title.setStyleSheet("font-size:28px;font-weight:700;")
@@ -212,10 +213,11 @@ class MainWindow(QMainWindow):
         self.disconnect_button = QPushButton("Disconnect"); self.disconnect_button.clicked.connect(lambda: self.worker.send("disconnect"))
         self.pause_button = QPushButton("Pause writing"); self.pause_button.clicked.connect(self.toggle_pause)
         self.tempo_box = QSpinBox(); self.tempo_box.setRange(40, 240); self.tempo_box.setValue(120); self.tempo_box.setSuffix(" BPM"); self.tempo_box.valueChanged.connect(self.set_tempo)
+        self.rests_button = QPushButton("Auto rests: ON"); self.rests_button.setCheckable(True); self.rests_button.setChecked(True); self.rests_button.toggled.connect(self.set_auto_rests)
         self.key_box = QComboBox(); self.key_box.addItems(["C major","G major","D major","A major","E major","B major","F♯ major","C♯ major","F major","B♭ major","E♭ major","A♭ major","D♭ major","G♭ major","C♭ major"]); self.key_box.currentTextChanged.connect(self.set_key)
         self.save_button = QPushButton("Save sheet"); self.save_button.clicked.connect(self.save_sheet)
         self.new_button = QPushButton("New sheet"); self.new_button.clicked.connect(self.new_sheet)
-        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.tempo_box,self.key_box,self.save_button,self.new_button): controls.addWidget(w)
+        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.tempo_box,self.key_box,self.rests_button,self.save_button,self.new_button): controls.addWidget(w)
         ll.addLayout(controls)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.staff = StaffView(); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
@@ -250,6 +252,10 @@ class MainWindow(QMainWindow):
         self.tempo_bpm = value; self.staff.tempo_bpm = value; self.staff.update()
     def set_key(self, value: str) -> None:
         self.key_signature = value; self.staff.key_signature = value; self.staff.update()
+    def set_auto_rests(self, enabled: bool) -> None:
+        self.auto_rests = enabled; self.staff.auto_rests = enabled
+        self.rests_button.setText("Auto rests: ON" if enabled else "Auto rests: OFF")
+        self.staff.update()
     def toggle_pause(self) -> None:
         self.paused = not self.paused; self.pause_button.setText("Resume writing" if self.paused else "Pause writing"); self.set_status("Writing paused — MIDI remains connected." if self.paused else "Writing resumed.")
     def set_status(self,message:str) -> None: self.status_label.setText(message)
@@ -265,7 +271,7 @@ class MainWindow(QMainWindow):
         name,ok = QInputDialog.getText(self,"Save sheet","Name this recording:")
         if not ok or not name.strip(): return
         safe = "".join(c for c in name.strip() if c.isalnum() or c in " -_").strip() or "Untitled"
-        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"time_signature":"4/4"}
+        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"auto_rests":self.auto_rests,"time_signature":"4/4"}
         path=library_dir()/(safe+".json")
         if path.exists():
             answer=QMessageBox.question(self,"Replace sheet",f"{safe} already exists. Replace it?")
@@ -279,7 +285,7 @@ class MainWindow(QMainWindow):
         if not item: return
         path=library_dir()/(item.text()+".json")
         try:
-            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.key_signature=self.key_signature; self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
+            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
         except Exception as exc: QMessageBox.critical(self,"Could not open sheet",str(exc))
     def delete_selected(self) -> None:
         item=self.library_list.currentItem()
