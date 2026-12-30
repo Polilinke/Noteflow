@@ -37,3 +37,17 @@ def test_midi_includes_note_on_and_note_off():
     midi = build_midi(SAMPLE)
     assert bytes([0x90, 60, 90]) in midi
     assert bytes([0x80, 60, 0]) in midi
+
+
+def test_musicxml_exports_explicit_dynamic():
+    data = dict(SAMPLE)
+    data["notes"] = [dict(SAMPLE["notes"][0], dynamic="f")]
+    root = ET.fromstring(build_musicxml(data))
+    assert root.find(".//dynamics/f") is not None
+
+
+def test_midi_key_signature_uses_signed_fifths():
+    data = dict(SAMPLE)
+    data["key_signature"] = "E♭ major"
+    midi = build_midi(data)
+    assert b"\\xff\\x59\\x02\\xfd\\x00" in midi
