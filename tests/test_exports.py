@@ -1,0 +1,39 @@
+from xml.etree import ElementTree as ET
+
+from noteflow.exports import build_midi, build_musicxml
+
+
+SAMPLE = {
+    "tempo_bpm": 120,
+    "time_signature": "4/4",
+    "key_signature": "G major",
+    "notes": [
+        {"pitch": 60, "start": 1000, "duration": 500, "velocity": 90, "channel": 0, "articulation": "Staccato"},
+        {"pitch": 48, "start": 1000, "duration": 1000, "velocity": 70, "channel": 0},
+    ],
+    "ties": [[0, 1]],
+}
+
+
+def test_musicxml_contains_piano_staves_key_time_and_articulation():
+    root = ET.fromstring(build_musicxml(SAMPLE))
+    assert root.tag == "score-partwise"
+    assert root.find(".//staves").text == "2"
+    assert root.find(".//fifths").text == "1"
+    assert root.find(".//beat-type").text == "4"
+    assert root.find(".//staccato") is not None
+    assert len(root.findall(".//tie")) == 2
+
+
+def test_midi_has_valid_header_and_track_chunks():
+    midi = build_midi(SAMPLE)
+    assert midi[:4] == b"MThd"
+    assert midi[14:18] == b"MTrk"
+    assert int.from_bytes(midi[4:8], "big") == 6
+    assert int.from_bytes(midi[18:22], "big") == len(midi) - 22
+
+
+def test_midi_includes_note_on_and_note_off():
+    midi = build_midi(SAMPLE)
+    assert bytes([0x90, 60, 90]) in midi
+    assert bytes([0x80, 60, 0]) in midi
