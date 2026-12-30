@@ -472,12 +472,25 @@ class StaffView(QWidget):
                 continue
             stem_up = staff_position(int(first_note["pitch"]))[1] <= 2
             arc = 22 if stem_up else -22
-            path = QPainterPath()
-            path.moveTo(x1 + 7, y1 + (2 if stem_up else -2))
-            path.cubicTo(x1 + 35, y1 + arc, x2 - 35, y2 + arc, x2 - 7, y2 + (2 if stem_up else -2))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(Qt.GlobalColor.cyan if self.selected_index in (first_index, second_index) else Qt.GlobalColor.white, 1.8))
-            p.drawPath(path)
+            if self.system_index(int(first_note["start"])) == self.system_index(int(second_note["start"])):
+                path = QPainterPath()
+                path.moveTo(x1 + 7, y1 + (2 if stem_up else -2))
+                path.cubicTo(x1 + 35, y1 + arc, x2 - 35, y2 + arc, x2 - 7, y2 + (2 if stem_up else -2))
+                p.drawPath(path)
+            else:
+                # A tie crossing a system break is engraved as two continuation
+                # arcs, rather than one long diagonal curve through the page.
+                first_right = max(160, self.width() - 48)
+                first_path = QPainterPath()
+                first_path.moveTo(x1 + 7, y1 + (2 if stem_up else -2))
+                first_path.cubicTo(x1 + 35, y1 + arc, first_right - 35, y1 + arc, first_right, y1 + (2 if stem_up else -2))
+                p.drawPath(first_path)
+                second_path = QPainterPath()
+                second_path.moveTo(150, y2 + (2 if stem_up else -2))
+                second_path.cubicTo(185, y2 + arc, x2 - 35, y2 + arc, x2 - 7, y2 + (2 if stem_up else -2))
+                p.drawPath(second_path)
 
         intervals = sorted((int(n["start"]), int(n.get("end") or (n["start"] + n.get("duration", 350)))) for n in self.records)
         merged = []
