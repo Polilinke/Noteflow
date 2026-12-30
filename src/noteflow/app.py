@@ -313,21 +313,54 @@ class StaffView(QWidget):
         return True, "Tie added."
 
     def cancel_tie(self) -> None:
-        self.pending_tie_star    def paintEvent(self, _event) -> None:
+        self.pending_tie_start = None
+        self.update()
+
+    def remove_tie_for_selected_note(self) -> bool:
+        if self.selected_index is None:
+            return False
+        before = len(self.ties)
+        self.ties = [pair for pair in self.ties if self.selected_index not in pair]
+        if len(self.ties) != before:
+            self.update()
+            return True
+        return False
+
+    def _measure_duration_ms(self) -> float:
+        numerator, denominator = (int(part) for part in self.time_signature.split("/"))
+        return 60000.0 / max(1, self.tempo_bpm) * numerator * 4 / denominator
+
+    def system_duration_ms(self) -> int:
+        # Wrap only after complete measures, never halfway through a bar.
+        measure_ms = self._measure_duration_ms()
+        usable_width = max(500, self.width() - 190)
+        measure_width = measure_ms / 1000.0 * self.pixels_per_second
+        bars_per_system = max(1, int(usable_width // max(1.0, measure_width)))
+        return max(1, int(round(bars_per_system * measure_ms)))
+
+    def paintEvent(self, _event) -> None:
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         p.fillRect(self.rect(), Qt.GlobalColor.black)
         white = QPen(Qt.GlobalColor.white, 1.35)
         left, gap = 95, 12
-        beat_ms = 60000 / max(1, self.tempo_bpm)
-        numerator, denominator = (int(part) for part in self.time_signature.split("/"))
-        beats_per_bar = numerator * 4 / denominator
-        measure_ms = beat_ms * beats_per_bar
+        beat_ms = 60000.0 / max(1, self.tempo_bpm)
+        measure_ms = self._measure_duration_ms()
         origin = self.origin_ms or 0
-        last_time = max([int(n.get("start", 0)) + int(n.get("duration", 350)) for n in self.records] + [int(p.get("time", 0)) for p in self.pedals] + [origin])
+        last_time = max(
+            [int(n.get("start", 0)) + int(n.get("duration", 350)) for n in self.records]
+            + [int(v.get("time", 0)) for v in self.pedals + self.markers]
+            + [origin]
+        )
+        system_duration = self.system_duration_ms()
         system_count = max(3, self.system_index(last_time) + 1)
-        duration = self.system_duration_ms()
-        key_order = {"C major": ("", 0), "G major": ("♯", 1), "D major": ("♯", 2), "A major": ("♯", 3), "E major": ("♯", 4), "B major": ("♯", 5), "F♯ major": ("♯", 6), "C♯ major": ("♯", 7), "F major": ("♭", 1), "B♭ major": ("♭", 2), "E♭ major": ("♭", 3), "A♭ major": ("♭", 4), "D♭ major": ("♭", 5), "G♭ major": ("♭", 6), "C♭ major": ("♭", 7)}
+        key_order = {
+            "C major": ("", 0), "G major": ("♯", 1), "D major": ("♯", 2),
+            "A major": ("♯", 3), "E major": ("♯", 4), "B major": ("♯", 5),
+            "F♯ major": ("♯", 6), "C♯ major": ("♯", 7), "F major": ("♭", 1),
+            "B♭ major": ("♭", 2), "E♭ major": ("♭", 3), "A♭ major": ("♭", 4),
+            "D♭ major": ("♭", 5), "G♭ major": ("♭", 6), "C♭ major": ("♭", 7),
+        }
         accidental, key_count = key_order.get(self.key_signature, ("", 0))
         for system in range(system_count):
             offset = system * self.SYSTEM_HEIGHT
@@ -337,50 +370,51 @@ class StaffView(QWidget):
             p.setFont(QFont("Segoe UI", 9))
             p.drawText(22, offset + 20, f"NOTEFLOW  /  SYSTEM {system + 1}  /  {self.time_signature}")
             for top in (treble_top, bass_top):
-                for i in range(5):
-                    y = top + i * gap
-                    p.drawLine(left, y, right, y)
+                for line in range(5):
+                    p.drawLine(left, top + line * gap, right, top + line * gap)
             p.setFont(QFont("Segoe UI Symbol", 31))
             p.drawText(28, treble_top + 42, "𝄞")
             p.drawText(28, bass_top + 42, "𝄢")
-            p.setFont(QFont("Segoe UI", 8))
-            p.drawText(26, offset + 207, "PED.")
             if key_count:
                 p.setFont(QFont("Segoe UI Symbol", 14))
                 positions = [3, 0, 4, 1, 5, 2, 6] if accidental == "♯" else [6, 2, 5, 1, 4, 0, 3]
                 for i in range(key_count):
-                    p.drawText(115 + i * 13, int(treble_top + 53 - positions[i] * (gap / 2)), accidental)
+                    for staff_top in (treble_top, bass_top):
+                        p.drawText(115 + i * 13, int(staff_top + 53 - positions[i] * gap / 2), accidental)
             p.setPen(QPen(Qt.GlobalColor.white, 0.8))
-            bar_time = origin + system * duration
-            while bar_time < origin + (system + 1) * duration:
-                x, _, _ = self.score_position(bar_time)
+            bar_time = origin + system * system_duration
+            while bar_time <= origin + (system + 1) * system_duration:
+                x, _, _ = self.score_position(int(bar_time))
                 if x >= 145:
                     p.drawLine(x, treble_top, x, bass_top + 48)
                 bar_time += measure_ms
             p.setPen(QPen(Qt.GlobalColor.darkGray, 1, Qt.PenStyle.DashLine))
             p.drawLine(0, offset + self.SYSTEM_HEIGHT - 5, self.width(), offset + self.SYSTEM_HEIGHT - 5)
 
-        quantise_step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}[self.quantisation]
+        quantise_step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}.get(self.quantisation, 0)
         def snapped(value: int) -> int:
             return origin + int(round((value - origin) / quantise_step) * quantise_step) if quantise_step else value
 
-        # Render noteheads, stems and flags in their wrapped system positions.
         grouped: dict[tuple[int, int, str], list[dict]] = defaultdict(list)
         for index, note in enumerate(self.records):
-            start = snapped(int(note["start"]))
-            x, system, offset = self.score_position(start)
+            start_time = snapped(int(note["start"]))
+            x, system, offset = self.score_position(start_time)
             clef, step = staff_position(int(note["pitch"]))
             top = 45 if clef == "treble" else 145
-            y = int(offset + top + 48 - step * (gap / 2))
-            grouped[(system, x, clef)].append({**note, "_index": index, "_x": x, "_y": y, "_offset": offset, "_step": step})
+            y = int(offset + top + 48 - step * gap / 2)
+            grouped[(system, x, clef)].append({**note, "_index": index, "_x": x, "_y": y, "_step": step, "_time": start_time})
+
+        beam_groups: dict[tuple[int, str, int], list[dict]] = defaultdict(list)
         for (system, x, clef), chord in grouped.items():
             offset = system * self.SYSTEM_HEIGHT
             top = offset + (45 if clef == "treble" else 145)
-            average = sum(n["_step"] for n in chord) / len(chord)
+            average = sum(note["_step"] for note in chord) / len(chord)
             stem_up = average <= 2
-            stem_note = min(chord, key=lambda n: n["_y"]) if stem_up else max(chord, key=lambda n: n["_y"])
+            stem_note = min(chord, key=lambda note: note["_y"]) if stem_up else max(chord, key=lambda note: note["_y"])
             stem_y = stem_note["_y"] - 3 if stem_up else stem_note["_y"] + 3
             stem_x = x + (6 if stem_up else -6)
+            end_y = stem_y + (-31 if stem_up else 31)
+            longest = max(int(note.get("duration", 350)) for note in chord)
             for note in chord:
                 y = note["_y"]
                 if y < top or y > top + 48:
@@ -401,18 +435,33 @@ class StaffView(QWidget):
                 p.rotate(-18)
                 p.drawEllipse(-8, -5, 16, 10)
                 p.restore()
-            longest = max(int(n.get("duration", 350)) for n in chord)
-            end_y = stem_y + (-31 if stem_up else 31)
             p.setPen(QPen(Qt.GlobalColor.white, 1.4))
             p.drawLine(stem_x, stem_y, stem_x, end_y)
             if longest < beat_ms * 0.78:
-                p.drawLine(stem_x, end_y, stem_x + (10 if stem_up else -10), end_y + (7 if stem_up else -7))
+                beat_slot = int(max(0, chord[0]["_time"] - origin) // beat_ms)
+                beam_groups[(system, clef, beat_slot)].append({"x": stem_x, "y": end_y, "up": stem_up, "duration": longest})
             elif longest >= beat_ms * 3.5:
                 p.setBrush(Qt.BrushStyle.NoBrush)
                 for note in chord:
                     p.drawEllipse(note["_x"] - 7, note["_y"] - 4, 14, 8)
 
-        # Ties can cross from one system to the next.
+        # Beam adjacent short notes in the same beat; isolated notes keep flags.
+        for beam_group in beam_groups.values():
+            beam_group.sort(key=lambda item: item["x"])
+            if len(beam_group) >= 2 and len({item["up"] for item in beam_group}) == 1:
+                first, last = beam_group[0], beam_group[-1]
+                p.setPen(QPen(Qt.GlobalColor.white, 5))
+                p.drawLine(first["x"], first["y"], last["x"], last["y"])
+                if any(item["duration"] < beat_ms * 0.38 for item in beam_group):
+                    shift = 7 if first["up"] else -7
+                    p.setPen(QPen(Qt.GlobalColor.white, 2))
+                    p.drawLine(first["x"], first["y"] + shift, last["x"], last["y"] + shift)
+            else:
+                for item in beam_group:
+                    direction = 1 if item["up"] else -1
+                    p.setPen(QPen(Qt.GlobalColor.white, 1.4))
+                    p.drawLine(item["x"], item["y"], item["x"] + 10, item["y"] + direction * 7)
+
         for first_index, second_index in self.ties:
             if not (0 <= first_index < len(self.records) and 0 <= second_index < len(self.records)):
                 continue
@@ -425,36 +474,37 @@ class StaffView(QWidget):
             arc = 22 if stem_up else -22
             path = QPainterPath()
             path.moveTo(x1 + 7, y1 + (2 if stem_up else -2))
-            path.cubicTo(x1 + 45, y1 + arc, x2 - 45, y2 + arc, x2 - 7, y2 + (2 if stem_up else -2))
+            path.cubicTo(x1 + 35, y1 + arc, x2 - 35, y2 + arc, x2 - 7, y2 + (2 if stem_up else -2))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(Qt.GlobalColor.cyan if self.selected_index in (first_index, second_index) else Qt.GlobalColor.white, 1.8))
             p.drawPath(path)
 
-        # Automatic rests, section markers and sustain pedal markings follow the same wrapped timeline.
         intervals = sorted((int(n["start"]), int(n.get("end") or (n["start"] + n.get("duration", 350)))) for n in self.records)
         merged = []
-        for start, end in intervals:
-            if merged and start <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        for start_time, end_time in intervals:
+            if merged and start_time <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end_time))
             else:
-                merged.append((start, end))
+                merged.append((start_time, end_time))
         if self.auto_rests:
             p.setPen(white)
             p.setFont(QFont("Segoe UI Symbol", 18))
             for (_, previous_end), (next_start, _) in zip(merged, merged[1:]):
-                gap_ms = next_start - previous_end
-                if gap_ms < beat_ms * 0.35:
+                if next_start - previous_end < beat_ms * 0.35 or self.system_index(previous_end) != self.system_index(next_start):
                     continue
-                x, system, offset = self.score_position(previous_end)
+                x, _, offset = self.score_position(previous_end)
+                gap_ms = next_start - previous_end
                 symbol = "𝄻" if gap_ms >= beat_ms * 3.5 else "𝄼" if gap_ms >= beat_ms * 1.75 else "𝄽" if gap_ms >= beat_ms * 0.8 else "𝄾"
-                p.drawText(x, offset + 45 + 34, symbol)
+                p.drawText(x, offset + 79, symbol)
+
         p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
         for marker in self.markers:
-            mx, system, offset = self.score_position(int(marker.get("time", origin)))
+            mx, _, offset = self.score_position(int(marker.get("time", origin)))
             p.setPen(QPen(Qt.GlobalColor.cyan, 1.2, Qt.PenStyle.DashLine))
             p.drawLine(mx, offset + 25, mx, offset + 205)
             p.setPen(QPen(Qt.GlobalColor.cyan, 1))
             p.drawText(mx + 4, offset + 35, str(marker.get("label", "Section")))
+
         pedal_down = None
         p.setPen(QPen(Qt.GlobalColor.white, 1.2))
         p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
@@ -463,31 +513,15 @@ class StaffView(QWidget):
             if pedal["down"]:
                 pedal_down = (x, system, offset)
                 p.drawText(x, offset + 207, "Ped.")
-            else:
-                if pedal_down is not None:
-                    px, psystem, poffset = pedal_down
-                    if psystem == system:
-                        p.drawLine(px + 2, poffset + 212, x - 3, offset + 212)
+            elif pedal_down is not None:
+                px, previous_system, previous_offset = pedal_down
+                if previous_system == system:
+                    p.drawLine(px + 2, previous_offset + 212, x - 3, offset + 212)
                 p.drawText(x - 2, offset + 207, "*")
                 pedal_down = None
         if pedal_down is not None:
-            px, psystem, poffset = pedal_down
-            p.drawLine(px + 2, poffset + 212, min(self.width() - 20, px + 180), poffset + 212)
-        p.end()
-  p.drawText(mx + 4, treble_top - 12, str(marker.get("label", "Section")))
-        # Sustain pedal spans are drawn as conventional Ped. and release marks.
-        pedal_down = None
-        p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
-        for pedal in sorted(self.pedals, key=lambda v: v["time"]):
-            x = 145 + int((pedal["time"] - origin) / 1000 * self.pixels_per_second)
-            if pedal["down"]:
-                pedal_down = x; p.drawText(x, 375, "Ped.")
-            else:
-                if pedal_down is not None:
-                    p.drawLine(pedal_down + 2, 380, x - 3, 380)
-                p.drawText(x - 2, 375, "*"); pedal_down = None
-        if pedal_down is not None:
-            p.drawLine(pedal_down + 2, 380, min(self.width() - 20, pedal_down + 180), 380)
+            px, previous_system, previous_offset = pedal_down
+            p.drawLine(px + 2, previous_offset + 212, min(self.width() - 20, px + 180), previous_offset + 212)
         p.end()
 
 class MidiWorker(QThread):
