@@ -28,6 +28,7 @@ def library_dir() -> Path:
 
 
 class StaffView(QWidget):
+    note_selected = Signal(int, object)
     """Scrollable black-page grand staff with timed notes and pedal markings."""
     def __init__(self) -> None:
         super().__init__()
@@ -43,10 +44,13 @@ class StaffView(QWidget):
         self.quantisation = "None"
         self.key_signature = "C major"
         self.auto_rests = True
+        self.selected_index: int | None = None
+        self.drag_anchor = None
+        self.setMouseTracking(True)
         self.setStyleSheet("background:#000;")
 
     def clear(self) -> None:
-        self.records.clear(); self.pedals.clear(); self.origin_ms = None
+        self.records.clear(); self.pedals.clear(); self.origin_ms = None; self.selected_index = None
         self.setMinimumWidth(1500); self.update()
 
     def load_data(self, data: dict) -> None:
@@ -80,6 +84,73 @@ class StaffView(QWidget):
         if self.origin_ms is None:
             self.origin_ms = event.timestamp_ms
         self._resize_for_content(); self.update()
+
+    def _note_screen_position(self, note: dict) -> tuple[int, int]:
+        origin = self.origin_ms or 0
+        beat_ms = 60000 / max(1, self.tempo_bpm)
+        step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}[self.quantisation]
+        start = int(note["start"])
+        if step:
+            start = origin + int(round((start - origin) / step) * step)
+        x = 145 + int((start - origin) / 1000 * self.pixels_per_second)
+        clef, staff_step = staff_position(int(note["pitch"]))
+        top = 70 if clef == "treble" else 220
+        return x, int(top + 48 - staff_step * 6)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() != Qt.MouseButton.LeftButton:
+            return super().mousePressEvent(event)
+        best = None
+        best_distance = 18 ** 2
+        for index, note in enumerate(self.records):
+            x, y = self._note_screen_position(note)
+            distance = (event.position().x() - x) ** 2 + (event.position().y() - y) ** 2
+            if distance < best_distance:
+                best, best_distance = index, distance
+        self.selected_index = best
+        if best is not None:
+            note = self.records[best]
+            self.drag_anchor = (event.position().toPoint(), int(note["start"]), int(note["pitch"]))
+            self.note_selected.emit(best, dict(note))
+        else:
+            self.drag_anchor = None
+            self.note_selected.emit(-1, {})
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.selected_index is None or self.drag_anchor is None or not (event.buttons() & Qt.MouseButton.LeftButton):
+            return
+        point, original_start, original_pitch = self.drag_anchor
+        dx = event.position().x() - point.x()
+        dy = event.position().y() - point.y()
+        note = self.records[self.selected_index]
+        note["start"] = max(0, original_start + int(dx / self.pixels_per_second * 1000))
+        note["pitch"] = max(21, min(108, original_pitch - int(round(dy / 6))))
+        self._resize_for_content()
+        self.note_selected.emit(self.selected_index, dict(note))
+        self.update()
+
+    def mouseReleaseEvent(self, event) -> None:
+        self.drag_anchor = None
+        super().mouseReleaseEvent(event)
+
+    def update_selected_note(self, pitch: int, duration: int) -> None:
+        if self.selected_index is None or not 0 <= self.selected_index < len(self.records):
+            return
+        self.records[self.selected_index]["pitch"] = max(21, min(108, pitch))
+        self.records[self.selected_index]["duration"] = max(50, duration)
+        self._resize_for_content()
+        self.note_selected.emit(self.selected_index, dict(self.records[self.selected_index]))
+        self.update()
+
+    def delete_selected_note(self) -> None:
+        if self.selected_index is None or not 0 <= self.selected_index < len(self.records):
+            return
+        del self.records[self.selected_index]
+        self.selected_index = None
+        self._resize_for_content()
+        self.note_selected.emit(-1, {})
+        self.update()
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -245,8 +316,19 @@ class MainWindow(QMainWindow):
         recording_controls.addWidget(self.record_button); recording_controls.addWidget(QLabel("Elapsed")); recording_controls.addWidget(self.recording_time_label)
         recording_controls.addWidget(self.metronome_button); recording_controls.addStretch(1)
         ll.addLayout(recording_controls)
+        edit_controls = QHBoxLayout()
+        edit_controls.addWidget(QLabel("Selected note · MIDI pitch"))
+        self.edit_pitch_box = QSpinBox(); self.edit_pitch_box.setRange(21, 108); self.edit_pitch_box.setValue(60)
+        edit_controls.addWidget(self.edit_pitch_box)
+        edit_controls.addWidget(QLabel("Duration (ms)"))
+        self.edit_duration_box = QSpinBox(); self.edit_duration_box.setRange(50, 10000); self.edit_duration_box.setValue(350)
+        edit_controls.addWidget(self.edit_duration_box)
+        self.apply_edit_button = QPushButton("Apply note edit"); self.apply_edit_button.setEnabled(False); self.apply_edit_button.clicked.connect(self.apply_note_edit)
+        self.delete_note_button = QPushButton("Delete selected note"); self.delete_note_button.setEnabled(False); self.delete_note_button.clicked.connect(self.delete_selected_note)
+        edit_controls.addWidget(self.apply_edit_button); edit_controls.addWidget(self.delete_note_button); edit_controls.addStretch(1)
+        ll.addLayout(edit_controls)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.staff = StaffView(); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
+        self.staff = StaffView(); self.staff.note_selected.connect(self.on_note_selected); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
         self.latest = QLabel("Waiting for MIDI input"); self.latest.setAlignment(Qt.AlignmentFlag.AlignCenter); self.latest.setStyleSheet("font-size:20px;font-weight:600;padding:8px;"); ll.addWidget(self.latest)
         self.event_label = QLabel("Notes received: 0"); self.event_label.setObjectName("muted"); ll.addWidget(self.event_label)
         self.pedal_label = QLabel("Sustain pedal: released"); self.pedal_label.setObjectName("muted"); ll.addWidget(self.pedal_label)
@@ -342,6 +424,25 @@ class MainWindow(QMainWindow):
             return
         seconds = int(time.monotonic() - self.recording_started_at)
         self.recording_time_label.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
+
+    def on_note_selected(self, index: int, note: dict) -> None:
+        enabled = index >= 0 and bool(note)
+        self.apply_edit_button.setEnabled(enabled)
+        self.delete_note_button.setEnabled(enabled)
+        if enabled:
+            self.edit_pitch_box.setValue(int(note.get("pitch", 60)))
+            self.edit_duration_box.setValue(int(note.get("duration", 350)))
+        else:
+            self.edit_pitch_box.setValue(60)
+            self.edit_duration_box.setValue(350)
+
+    def apply_note_edit(self) -> None:
+        self.staff.update_selected_note(self.edit_pitch_box.value(), self.edit_duration_box.value())
+        self.set_status("Selected note updated.")
+
+    def delete_selected_note(self) -> None:
+        self.staff.delete_selected_note()
+        self.set_status("Selected note deleted.")
 
     def set_tempo(self, value: int) -> None:
         self.tempo_bpm = value; self.staff.tempo_bpm = value; self.staff.update()
