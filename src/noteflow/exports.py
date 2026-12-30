@@ -164,15 +164,33 @@ def build_midi(data: dict) -> bytes:
     events = [(0, b"\xff\x51\x03" + micros.to_bytes(3, "big")),
               (0, b"\xff\x58\x04" + bytes([numerator, denominator.bit_length() - 1, 24, 8])),
               (0, b"\xff\x59\x02" + bytes([fifths & 0xFF, 0]))]
-    for note in data.get("notes", []):
-        start_ms = max(0, int(note.get("start", 0)) - min((int(n.get("start", 0)) for n in data.get("notes", [])), default=0))
+    notes = list(data.get("notes", []))
+    origin = min([int(n.get("start", 0)) for n in notes] +
+                 [int(p.get("time", 0)) for p in data.get("pedals", [])] + [0])
+    ties = {int(a): int(b) for a, b in data.get("ties", []) if 0 <= int(a) < len(notes) and 0 <= int(b) < len(notes)}
+    incoming = set(ties.values())
+    consumed = set()
+    for index, note in enumerate(notes):
+        if index in incoming or index in consumed:
+            continue
+        final_note = note
+        next_index = ties.get(index)
+        while next_index is not None and next_index not in consumed:
+            consumed.add(next_index)
+            final_note = notes[next_index]
+            next_index = ties.get(next_index)
+        start_ms = max(0, int(note.get("start", 0)) - origin)
+        end_ms = int(final_note.get("start", 0)) + max(1, int(final_note.get("duration", 350)))
         start_tick = int(round(start_ms * tempo * ppq / 60000))
-        duration_tick = max(1, int(round(max(1, int(note.get("duration", 350))) * tempo * ppq / 60000)))
+        duration_tick = max(1, int(round(max(1, end_ms - int(note.get("start", 0))) * tempo * ppq / 60000)))
         channel = max(0, min(15, int(note.get("channel", 0))))
         pitch = max(0, min(127, int(note.get("pitch", 60))))
         velocity = max(1, min(127, int(note.get("velocity", 64))))
         events.append((start_tick, bytes([0x90 | channel, pitch, velocity])))
         events.append((start_tick + duration_tick, bytes([0x80 | channel, pitch, 0])))
+    for pedal in data.get("pedals", []):
+        tick = int(round(max(0, int(pedal.get("time", origin)) - origin) * tempo * ppq / 60000))
+        events.append((tick, bytes([0xB0, 64, 127 if pedal.get("down") else 0])))
     events.sort(key=lambda item: (item[0], 0 if item[1][0] & 0xF0 == 0x80 else 1))
     track = bytearray()
     previous = 0
