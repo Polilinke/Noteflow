@@ -836,7 +836,7 @@ class MainWindow(QMainWindow):
         if self.staff.records or self.staff.pedals:
             answer = QMessageBox.question(self,"New sheet","Start a new sheet? Save the current one first if you want to keep it.")
             if answer != QMessageBox.StandardButton.Yes: return
-        self.staff.clear(); self.refresh_intelligence_views(); self.count=0; self.event_label.setText("Notes received: 0"); self.latest.setText("Waiting for MIDI input")
+        self.staff.clear(); self.current_take_id = None; self.current_take_title = "Untitled take"; self.refresh_intelligence_views(); self.count=0; self.event_label.setText("Notes received: 0"); self.latest.setText("Waiting for MIDI input")
     def add_section_marker(self) -> None:
         if not self.staff.records:
             self.set_status("Record some notes before adding a section marker."); return
@@ -932,7 +932,9 @@ class MainWindow(QMainWindow):
         if self.recording_active and path.stem == self.current_take_id:
             self.set_status("Stop recording before deleting the active take."); return
         if QMessageBox.question(self, "Delete take", f"Delete '{path.stem}'? This cannot be undone.") != QMessageBox.StandardButton.Yes: return
-        path.unlink(missing_ok=True); self.refresh_takes(); self.set_status("Take deleted.")
+        path.unlink(missing_ok=True)
+        if path.stem == self.current_take_id: self.current_take_id = None
+        self.refresh_takes(); self.set_status("Take deleted.")
 
     def check_recovery(self) -> None:
         if not self.recovery_path.exists(): return
@@ -969,7 +971,7 @@ class MainWindow(QMainWindow):
         if not item: return
         path=library_dir()/(item.text()+".json")
         try:
-            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.refresh_intelligence_views(); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.time_signature=data.get("time_signature","4/4"); self.quantisation=data.get("quantisation","None"); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature); self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.time_signature=self.time_signature; self.staff.quantisation=self.quantisation; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
+            data=json.loads(path.read_text(encoding="utf-8")); self.current_take_id = None; self.staff.load_data(data); self.refresh_intelligence_views(); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.time_signature=data.get("time_signature","4/4"); self.quantisation=data.get("quantisation","None"); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature); self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.time_signature=self.time_signature; self.staff.quantisation=self.quantisation; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
         except Exception as exc: QMessageBox.critical(self,"Could not open sheet",str(exc))
     def delete_selected(self) -> None:
         item=self.library_list.currentItem()
