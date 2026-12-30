@@ -12,7 +12,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal, QStandardPaths, QTimer
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QBrush, QAction, QPainterPath
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QBrush, QAction, QPainterPath, QPdfWriter, QPageSize, QImage
+from PySide6.QtSvg import QSvgGenerator
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
     QVBoxLayout, QWidget, QScrollArea, QTabWidget, QListWidget, QFileDialog,
@@ -23,6 +24,7 @@ from noteflow.ble_midi import BleMidiConnection, MidiEvent
 from noteflow.notation import note_name, note_spelling, staff_position
 from noteflow.musical_intelligence import chord_events, dynamic_from_velocity, close_note_record
 from noteflow.engraving import articulation_glyph, beam_level, duration_kind, dynamic_mark, grouping_beat_ms, rest_symbol
+from noteflow.exports import build_midi, build_musicxml
 
 def app_data_dir() -> Path:
     path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
@@ -723,6 +725,15 @@ class MainWindow(QMainWindow):
         edit_controls.addWidget(self.tie_button); edit_controls.addWidget(self.remove_tie_button); edit_controls.addStretch(1)
         ll.addLayout(edit_controls)
         ll.addLayout(mark_controls)
+        export_controls = QHBoxLayout()
+        export_controls.addWidget(QLabel("Export"))
+        for caption, handler in (("PDF", self.export_pdf), ("MusicXML", self.export_musicxml),
+                                 ("MIDI", self.export_midi), ("PNG", self.export_png), ("SVG", self.export_svg)):
+            export_button = QPushButton(caption)
+            export_button.clicked.connect(handler)
+            export_controls.addWidget(export_button)
+        export_controls.addStretch(1)
+        ll.addLayout(export_controls)
         self.piano_roll = PianoRollView()
         self.tabs.addTab(self.piano_roll, "Piano roll")
         self.chord_label = QLabel("Chord recognition: waiting for notes")
@@ -748,6 +759,86 @@ class MainWindow(QMainWindow):
         tl.addLayout(take_buttons); self.tabs.addTab(takes, "Recording takes")
         self.setCentralWidget(root); self.refresh_library(); self.refresh_takes()
         QTimer.singleShot(500, self.check_recovery)
+
+    def export_data(self) -> dict:
+        return {
+            "notes": [dict(note) for note in self.staff.records],
+            "pedals": [dict(item) for item in self.staff.pedals],
+            "ties": [list(pair) for pair in self.staff.ties],
+            "markers": [dict(item) for item in self.staff.markers],
+            "tempo_bpm": self.tempo_bpm,
+            "time_signature": self.time_signature,
+            "key_signature": self.key_signature,
+            "quantisation": self.quantisation,
+            "auto_rests": self.auto_rests,
+        }
+
+    def export_musicxml(self) -> None:
+        if not self.staff.records:
+            self.set_status("Record or open notes before exporting."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Export MusicXML", "NoteFlow-score.musicxml", "MusicXML (*.musicxml *.xml)")
+        if not path: return
+        try:
+            Path(path).write_text(build_musicxml(self.export_data()), encoding="utf-8")
+            self.set_status(f"MusicXML exported: {Path(path).name}")
+        except Exception as exc: QMessageBox.critical(self, "MusicXML export failed", str(exc))
+
+    def export_midi(self) -> None:
+        if not self.staff.records:
+            self.set_status("Record or open notes before exporting."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Export MIDI", "NoteFlow-performance.mid", "MIDI files (*.mid *.midi)")
+        if not path: return
+        try:
+            Path(path).write_bytes(build_midi(self.export_data()))
+            self.set_status(f"MIDI exported: {Path(path).name}")
+        except Exception as exc: QMessageBox.critical(self, "MIDI export failed", str(exc))
+
+    def export_png(self) -> None:
+        if not self.staff.records:
+            self.set_status("Record or open notes before exporting."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Export score image", "NoteFlow-score.png", "PNG image (*.png)")
+        if not path: return
+        try:
+            image = QImage(self.staff.size(), QImage.Format.Format_ARGB32)
+            image.fill(QColor("#080808"))
+            painter = QPainter(image); self.staff.render(painter); painter.end()
+            if not image.save(path, "PNG"): raise RuntimeError("Qt could not write the PNG image.")
+            self.set_status(f"PNG exported: {Path(path).name}")
+        except Exception as exc: QMessageBox.critical(self, "PNG export failed", str(exc))
+
+    def export_svg(self) -> None:
+        if not self.staff.records:
+            self.set_status("Record or open notes before exporting."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Export vector score", "NoteFlow-score.svg", "SVG image (*.svg)")
+        if not path: return
+        try:
+            generator = QSvgGenerator(); generator.setFileName(path)
+            generator.setSize(self.staff.size()); generator.setViewBox(self.staff.rect())
+            painter = QPainter(generator); self.staff.render(painter); painter.end()
+            self.set_status(f"SVG exported: {Path(path).name}")
+        except Exception as exc: QMessageBox.critical(self, "SVG export failed", str(exc))
+
+    def export_pdf(self) -> None:
+        if not self.staff.records:
+            self.set_status("Record or open notes before exporting."); return
+        path, _ = QFileDialog.getSaveFileName(self, "Export printable score", "NoteFlow-score.pdf", "PDF document (*.pdf)")
+        if not path: return
+        try:
+            writer = QPdfWriter(path); writer.setResolution(120)
+            writer.setPageSize(QPageSize(QPageSize.PageSizeId.A4))
+            painter = QPainter(writer)
+            scale = writer.width() / max(1, self.staff.width())
+            source_page_height = max(1, int(writer.height() / scale))
+            total_height = max(self.staff.height(), self.staff.minimumHeight())
+            page_top = 0
+            while page_top < total_height:
+                painter.save(); painter.scale(scale, scale); painter.translate(0, -page_top)
+                self.staff.render(painter); painter.restore()
+                page_top += source_page_height
+                if page_top < total_height: writer.newPage()
+            painter.end()
+            self.set_status(f"PDF exported: {Path(path).name}")
+        except Exception as exc: QMessageBox.critical(self, "PDF export failed", str(exc))
 
     def refresh_intelligence_views(self) -> None:
         self.piano_roll.set_records(self.staff.records, self.staff.origin_ms)
