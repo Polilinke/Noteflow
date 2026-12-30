@@ -52,6 +52,14 @@ Make sure Bluetooth is enabled in Windows. Pair/connect from inside NoteFlow; do
 
 BLE-MIDI uses the MIDI Bluetooth SIG GATT service UUID `03B80E5A-EDE8-4B33-A751-6CE34EC4C700` and characteristic UUID `7772E5DB-3868-4112-A1A9-F2669D106BF3`. NoteFlow scans for BLE peripherals and checks for that service rather than assuming every device named RP107 is a MIDI endpoint.
 
+## Export
+
+- Export the visible engraved grand staff to multipage A4 PDF.
+- Export the score as MusicXML with piano grand-staff setup, key/time signature, tempo, note values, simultaneous chord tones, ties, articulations, and explicit dynamics.
+- Export the captured performance as Standard MIDI with tempo, time signature, key signature, channels, velocities, and note timing.
+- Export the engraved page as PNG or SVG.
+- MusicXML rhythm/rest inference is still approximate; rests and some advanced engraving details are not yet fully represented as editable MusicXML events.
+
 ## Notation engraving
 
 - Note values are classified from the recorded duration and current tempo, with whole, half, quarter, eighth, sixteenth, and thirty-second note handling.
