@@ -117,7 +117,7 @@ class StaffView(QWidget):
         grouped: dict[int, list[dict]] = defaultdict(list)
         quantise_step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}[self.quantisation]
         def snapped(value: int) -> int:
-            return int(round(value / quantise_step) * quantise_step) if quantise_step else value
+            return origin + int(round((value - origin) / quantise_step) * quantise_step) if quantise_step else value
         for note in self.records:
             display_start = snapped(int(note["start"]))
             x = 145 + int((display_start - origin) / 1000 * self.pixels_per_second)
