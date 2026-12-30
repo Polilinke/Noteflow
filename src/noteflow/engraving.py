@@ -60,3 +60,12 @@ def dynamic_mark(velocity: int, override: str = "Auto") -> str:
     if value < 96: return "f"
     if value < 112: return "ff"
     return "fff"
+
+
+def grouping_beat_ms(tempo_bpm: int, time_signature: str) -> float:
+    """Return the notated beat grouping duration, including compound 6/8-family meters."""
+    numerator, denominator = (int(part) for part in time_signature.split("/"))
+    quarter_ms = 60000.0 / max(1, int(tempo_bpm))
+    if denominator == 8 and numerator in (6, 9, 12):
+        return quarter_ms * 1.5
+    return quarter_ms * 4 / denominator
