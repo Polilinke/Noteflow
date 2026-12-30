@@ -56,7 +56,7 @@ BLE-MIDI uses the MIDI Bluetooth SIG GATT service UUID `03B80E5A-EDE8-4B33-A751-
 
 - Export the visible engraved grand staff to multipage A4 PDF.
 - Export the score as MusicXML with piano grand-staff setup, key/time signature, tempo, note values, simultaneous chord tones, ties, articulations, and explicit dynamics.
-- Export the captured performance as Standard MIDI with tempo, time signature, key signature, channels, velocities, and note timing.
+- Export the captured performance as Standard MIDI with tempo, time signature, key signature, channels, velocities, note timing, tied-note continuity, and sustain-pedal controller events.
 - Export the engraved page as PNG or SVG.
 - MusicXML rhythm/rest inference is still approximate; rests and some advanced engraving details are not yet fully represented as editable MusicXML events.
 
