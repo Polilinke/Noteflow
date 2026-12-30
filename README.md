@@ -18,6 +18,15 @@ This first milestone focuses on proving the Bluetooth MIDI connection and correc
 - MIDI velocity is translated into approximate dynamic markings from ppp through fff. These are estimates, not acoustic loudness measurements.
 - Original MIDI timestamps are retained; the piano roll does not rewrite or quantise the source events.
 
+## Recording management
+
+- Each recording session is stored as a separate take; starting a new take does not overwrite earlier takes.
+- Takes are automatically saved to the local application data folder while recording, using atomic file replacement.
+- On an unexpected shutdown, NoteFlow offers to recover the latest autosaved take at the next launch.
+- The Recording takes tab lists each take with its name, creation date, duration, and note count. Takes can be opened, renamed, or deleted.
+- Add Intro, Verse, Pre-Chorus, Chorus, Bridge, Outro, or custom section markers while recording. Markers are saved with the take and displayed on the grand staff.
+- A normal application shutdown removes the crash-recovery prompt file; the saved take itself remains in the take library.
+
 ## Technology
 
 - Python 3.11+
