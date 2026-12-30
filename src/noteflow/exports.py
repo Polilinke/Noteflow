@@ -91,6 +91,13 @@ def build_musicxml(data: dict) -> str:
                     cursor = offset
                 duration_ms = max(1, int(note.get("duration", 350)))
                 duration = max(1, int(round(duration_ms / beat_ms * divisions)))
+                dynamic = str(note.get("dynamic", "Auto"))
+                if dynamic != "Auto":
+                    direction = ET.SubElement(measure, "direction", placement="below")
+                    direction_type = ET.SubElement(direction, "direction-type")
+                    dynamics = ET.SubElement(direction_type, "dynamics")
+                    ET.SubElement(dynamics, dynamic)
+                    ET.SubElement(direction, "staff").text = str(staff_number)
                 element = ET.SubElement(measure, "note")
                 pitch = ET.SubElement(element, "pitch")
                 step, alter, octave = _pitch_parts(int(note.get("pitch", 60)))
@@ -138,9 +145,11 @@ def build_midi(data: dict) -> bytes:
     tempo = max(1, int(data.get("tempo_bpm", 120)))
     micros = int(60_000_000 / tempo)
     ppq = 480
+    numerator, denominator = (int(x) for x in str(data.get("time_signature", "4/4")).split("/"))
+    fifths = KEYS.get(data.get("key_signature", "C major"), 0)
     events = [(0, b"\xff\x51\x03" + micros.to_bytes(3, "big")),
-              (0, b"\xff\x58\x04" + bytes([int(str(data.get("time_signature", "4/4")).split("/")[0]), int(str(data.get("time_signature", "4/4")).split("/")[1]).bit_length()-1, 24, 8])),
-              (0, b"\xff\x59\x02" + bytes([0 if KEYS.get(data.get("key_signature", "C major"), 0) >= 0 else 0xFF, abs(KEYS.get(data.get("key_signature", "C major"), 0))]))]
+              (0, b"\xff\x58\x04" + bytes([numerator, denominator.bit_length() - 1, 24, 8])),
+              (0, b"\xff\x59\x02" + bytes([fifths & 0xFF, 0]))]
     for note in data.get("notes", []):
         start_ms = max(0, int(note.get("start", 0)) - min((int(n.get("start", 0)) for n in data.get("notes", [])), default=0))
         start_tick = int(round(start_ms * tempo * ppq / 60000))
