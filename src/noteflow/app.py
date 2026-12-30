@@ -64,9 +64,14 @@ class StaffView(QWidget):
         self.origin_ms = min(times) if times else None
         self._resize_for_content(); self.update()
 
+    PAGE_WIDTH = 1100
+    PAGE_MARGIN = 70
+
     def _resize_for_content(self) -> None:
         last = max([n.get("start", 0) + n.get("duration", 350) for n in self.records] + [p.get("time", 0) for p in self.pedals] + [0])
-        self.setMinimumWidth(max(1500, int(150 + last / 1000 * self.pixels_per_second)))
+        content_width = 145 + last / 1000 * self.pixels_per_second + 100
+        page_count = max(1, int((content_width - self.PAGE_MARGIN) // (self.PAGE_WIDTH - self.PAGE_MARGIN)) + 1)
+        self.setMinimumWidth(page_count * self.PAGE_WIDTH)
 
     def add_event(self, event: MidiEvent) -> None:
         if event.kind == "sustain_on":
@@ -163,11 +168,22 @@ class StaffView(QWidget):
         p.setPen(white); p.setFont(QFont("Segoe UI", 10))
         p.drawText(22, 24, f"NOTEFLOW  /  LIVE SCORE  /  {self.time_signature}")
         left, treble_top, bass_top, gap = 95, 70, 220, 12
-        right = self.width() - 28
-        for top in (treble_top, bass_top):
-            for i in range(5):
-                y = top + i * gap
-                p.drawLine(left, y, right, y)
+        # Each fixed-width region is a separate landscape score page in the horizontal workspace.
+        page_count = max(1, (self.width() + self.PAGE_WIDTH - 1) // self.PAGE_WIDTH)
+        for page in range(page_count):
+            page_left = page * self.PAGE_WIDTH
+            page_right = page_left + self.PAGE_WIDTH
+            if page:
+                p.setPen(QPen(Qt.GlobalColor.darkGray, 1.2))
+                p.drawLine(page_left, 12, page_left, 395)
+            p.setPen(white)
+            p.setFont(QFont("Segoe UI", 9))
+            p.drawText(page_left + 22, 24, f"NOTEFLOW  /  PAGE {page + 1}  /  {self.time_signature}")
+            p.setPen(white)
+            for top in (treble_top, bass_top):
+                for i in range(5):
+                    y = top + i * gap
+                    p.drawLine(page_left + left, y, page_right - 35, y)
         p.setFont(QFont("Segoe UI Symbol", 34))
         p.drawText(28, treble_top + 42, "𝄞"); p.drawText(28, bass_top + 42, "𝄢")
         p.setFont(QFont("Segoe UI", 9)); p.drawText(26, 355, "PED.")
@@ -179,8 +195,18 @@ class StaffView(QWidget):
         p.setPen(QPen(Qt.GlobalColor.white, 0.8))
         x = 145
         while x < self.width():
+            # Keep barlines continuous across pages; page boundaries remain visually distinct.
             p.drawLine(int(x), treble_top, int(x), bass_top + 48)
-            x += measure_px
+            x += max(1, measure_px)
+        # Subtle page edges and bottom labels make the page count explicit while scrolling.
+        p.setPen(QPen(Qt.GlobalColor.darkGray, 1, Qt.PenStyle.DashLine))
+        for page in range(1, page_count):
+            edge = page * self.PAGE_WIDTH
+            p.drawLine(edge, 12, edge, 395)
+        p.setPen(QPen(Qt.GlobalColor.gray, 1))
+        p.setFont(QFont("Segoe UI", 8))
+        for page in range(page_count):
+            p.drawText(page * self.PAGE_WIDTH + 22, 402, f"PAGE {page + 1}")
         key_order = {"C major": ("", 0), "G major": ("♯", 1), "D major": ("♯", 2), "A major": ("♯", 3), "E major": ("♯", 4), "B major": ("♯", 5), "F♯ major": ("♯", 6), "C♯ major": ("♯", 7), "F major": ("♭", 1), "B♭ major": ("♭", 2), "E♭ major": ("♭", 3), "A♭ major": ("♭", 4), "D♭ major": ("♭", 5), "G♭ major": ("♭", 6), "C♭ major": ("♭", 7)}
         accidental, key_count = key_order.get(self.key_signature, ("", 0))
         if key_count:
