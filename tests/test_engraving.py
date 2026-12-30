@@ -38,3 +38,13 @@ def test_dynamic_override_and_velocity_estimate():
     assert dynamic_mark(72) == "mf"
     assert dynamic_mark(100) == "ff"
     assert dynamic_mark(30, "p") == "p"
+
+
+def test_compound_metre_uses_dotted_quarter_grouping():
+    from noteflow.engraving import grouping_beat_ms
+
+    assert grouping_beat_ms(120, "6/8") == 750
+    assert grouping_beat_ms(120, "9/8") == 750
+    assert grouping_beat_ms(120, "12/8") == 750
+    assert grouping_beat_ms(120, "3/4") == 500
+    assert grouping_beat_ms(120, "7/8") == 250
