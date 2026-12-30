@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
 from noteflow.notation import note_name, note_spelling, staff_position
 from noteflow.musical_intelligence import chord_events, dynamic_from_velocity, close_note_record
-from noteflow.engraving import articulation_glyph, beam_level, duration_kind, dynamic_mark, rest_symbol
+from noteflow.engraving import articulation_glyph, beam_level, duration_kind, dynamic_mark, grouping_beat_ms, rest_symbol
 
 def app_data_dir() -> Path:
     path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
@@ -512,7 +512,7 @@ class StaffView(QWidget):
                 p.drawLine(stem_x, stem_y, stem_x, end_y)
             level = beam_level(longest, beat_ms)
             if level:
-                beat_slot = int(max(0, chord[0]["_time"] - origin) // beat_ms)
+                beat_slot = int(max(0, chord[0]["_time"] - origin) // grouping_beat_ms(self.tempo_bpm, self.time_signature))
                 beam_groups[(system, clef, beat_slot)].append({
                     "x": stem_x, "y": end_y, "up": stem_up,
                     "duration": longest, "level": level, "time": chord[0]["_time"],
@@ -524,7 +524,7 @@ class StaffView(QWidget):
             raw_group.sort(key=lambda item: item["time"])
             segments: list[list[dict]] = []
             for item in raw_group:
-                if not segments or item["time"] - segments[-1][-1]["time"] > beat_ms * 0.65:
+                if not segments or item["time"] - segments[-1][-1]["time"] > grouping_beat_ms(self.tempo_bpm, self.time_signature) * 0.65:
                     segments.append([item])
                 else:
                     segments[-1].append(item)
