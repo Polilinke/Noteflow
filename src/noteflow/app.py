@@ -166,7 +166,6 @@ class StaffView(QWidget):
         p.fillRect(self.rect(), Qt.GlobalColor.black)
         white = QPen(Qt.GlobalColor.white, 1.35)
         p.setPen(white); p.setFont(QFont("Segoe UI", 10))
-        p.drawText(22, 24, f"NOTEFLOW  /  LIVE SCORE  /  {self.time_signature}")
         left, treble_top, bass_top, gap = 95, 70, 220, 12
         # Each fixed-width region is a separate landscape score page in the horizontal workspace.
         page_count = max(1, (self.width() + self.PAGE_WIDTH - 1) // self.PAGE_WIDTH)
