@@ -38,6 +38,8 @@ class StaffView(QWidget):
         self.origin_ms: int | None = None
         self.pixels_per_second = 120.0
         self.tempo_bpm = 120
+        self.time_signature = "4/4"
+        self.quantisation = "None"
         self.key_signature = "C major"
         self.auto_rests = True
         self.setStyleSheet("background:#000;")
@@ -50,6 +52,8 @@ class StaffView(QWidget):
         self.records = list(data.get("notes", []))
         self.pedals = list(data.get("pedals", []))
         self.tempo_bpm = int(data.get("tempo_bpm", 120))
+        self.time_signature = data.get("time_signature", "4/4")
+        self.quantisation = data.get("quantisation", "None")
         self.key_signature = data.get("key_signature", "C major")
         times = [n.get("start", 0) for n in self.records] + [p.get("time", 0) for p in self.pedals]
         self.origin_ms = min(times) if times else None
@@ -81,7 +85,7 @@ class StaffView(QWidget):
         p.fillRect(self.rect(), Qt.GlobalColor.black)
         white = QPen(Qt.GlobalColor.white, 1.35)
         p.setPen(white); p.setFont(QFont("Segoe UI", 10))
-        p.drawText(22, 24, "NOTEFLOW  /  LIVE SCORE  /  4·4")
+        p.drawText(22, 24, f"NOTEFLOW  /  LIVE SCORE  /  {self.time_signature}")
         left, treble_top, bass_top, gap = 95, 70, 220, 12
         right = self.width() - 28
         for top in (treble_top, bass_top):
@@ -91,9 +95,11 @@ class StaffView(QWidget):
         p.setFont(QFont("Segoe UI Symbol", 34))
         p.drawText(28, treble_top + 42, "𝄞"); p.drawText(28, bass_top + 42, "𝄢")
         p.setFont(QFont("Segoe UI", 9)); p.drawText(26, 355, "PED.")
-        # Bar spacing follows the selected tempo in 4/4.
+        # Tempo is quarter-notes per minute; convert the time signature to quarter-note beats per bar.
         beat_ms = 60000 / max(1, self.tempo_bpm)
-        measure_px = beat_ms * 4 / 1000 * self.pixels_per_second
+        numerator, denominator = (int(part) for part in self.time_signature.split("/"))
+        beats_per_bar = numerator * 4 / denominator
+        measure_px = beat_ms * beats_per_bar / 1000 * self.pixels_per_second
         p.setPen(QPen(Qt.GlobalColor.white, 0.8))
         x = 145
         while x < self.width():
@@ -109,9 +115,13 @@ class StaffView(QWidget):
         # Notes at time-proportional horizontal positions; simultaneous notes share x.
         origin = self.origin_ms or 0
         grouped: dict[int, list[dict]] = defaultdict(list)
+        quantise_step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}[self.quantisation]
+        def snapped(value: int) -> int:
+            return int(round(value / quantise_step) * quantise_step) if quantise_step else value
         for note in self.records:
-            x = 145 + int((note["start"] - origin) / 1000 * self.pixels_per_second)
-            grouped[x].append(note)
+            display_start = snapped(int(note["start"]))
+            x = 145 + int((display_start - origin) / 1000 * self.pixels_per_second)
+            grouped[x].append({**note, "_display_duration": max(1, snapped(int(note.get("start", 0) + note.get("duration", 350))) - display_start) if quantise_step else int(note.get("duration", 350))})
         for x, chord in grouped.items():
             for note in chord:
                 clef, step = staff_position(int(note["pitch"]))
@@ -134,7 +144,7 @@ class StaffView(QWidget):
                 sy = y - 3 if stem_up else y + 3
                 ey = sy - 31 if stem_up else sy + 31
                 p.drawLine(sx, sy, sx, ey)
-                dur = max(90, int(note.get("duration", 350)))
+                dur = max(90, int(note.get("_display_duration", note.get("duration", 350))))
                 if dur < 260:
                     p.drawLine(sx, ey, sx + (10 if stem_up else -10), ey + (7 if stem_up else -7))
                 elif dur >= 850:
@@ -201,7 +211,7 @@ class MainWindow(QMainWindow):
         super().__init__(); self.setWindowTitle("NoteFlow — Live Piano Transcription"); self.resize(1250, 820); self.setMinimumSize(900, 620)
         self.worker = MidiWorker(); self.worker.status.connect(self.set_status); self.worker.devices.connect(self.show_devices); self.worker.note.connect(self.show_note); self.worker.error.connect(self.show_error); self.worker.start()
         self.paused = False; self.pending: dict[tuple[int, int], list[int]] = {}; self.count = 0
-        self.tempo_bpm = 120; self.key_signature = "C major"; self.auto_rests = True
+        self.tempo_bpm = 120; self.time_signature = "4/4"; self.quantisation = "None"; self.key_signature = "C major"; self.auto_rests = True
         root = QWidget(); root.setStyleSheet("QWidget{background:#080808;color:#f5f5f5;font-family:'Segoe UI';} QLabel#muted{color:#aaa;} QPushButton,QComboBox,QListWidget{background:#191919;color:#fff;border:1px solid #555;border-radius:6px;padding:8px;} QPushButton:hover{background:#303030;} QTabWidget::pane{border:1px solid #333;}")
         outer = QVBoxLayout(root); outer.setContentsMargins(22,18,22,18)
         title = QLabel("NoteFlow"); title.setStyleSheet("font-size:28px;font-weight:700;")
@@ -213,11 +223,13 @@ class MainWindow(QMainWindow):
         self.disconnect_button = QPushButton("Disconnect"); self.disconnect_button.clicked.connect(lambda: self.worker.send("disconnect"))
         self.pause_button = QPushButton("Pause writing"); self.pause_button.clicked.connect(self.toggle_pause)
         self.tempo_box = QSpinBox(); self.tempo_box.setRange(40, 240); self.tempo_box.setValue(120); self.tempo_box.setSuffix(" BPM"); self.tempo_box.valueChanged.connect(self.set_tempo)
+        self.time_signature_box = QComboBox(); self.time_signature_box.addItems(["2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "9/8", "12/8"]); self.time_signature_box.setCurrentText("4/4"); self.time_signature_box.currentTextChanged.connect(self.set_time_signature)
+        self.quantisation_box = QComboBox(); self.quantisation_box.addItems(["None", "1/4", "1/8", "1/16", "1/32"]); self.quantisation_box.currentTextChanged.connect(self.set_quantisation)
         self.rests_button = QPushButton("Auto rests: ON"); self.rests_button.setCheckable(True); self.rests_button.setChecked(True); self.rests_button.toggled.connect(self.set_auto_rests)
         self.key_box = QComboBox(); self.key_box.addItems(["C major","G major","D major","A major","E major","B major","F♯ major","C♯ major","F major","B♭ major","E♭ major","A♭ major","D♭ major","G♭ major","C♭ major"]); self.key_box.currentTextChanged.connect(self.set_key)
         self.save_button = QPushButton("Save sheet"); self.save_button.clicked.connect(self.save_sheet)
         self.new_button = QPushButton("New sheet"); self.new_button.clicked.connect(self.new_sheet)
-        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.tempo_box,self.key_box,self.rests_button,self.save_button,self.new_button): controls.addWidget(w)
+        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.tempo_box,self.time_signature_box,self.quantisation_box,self.key_box,self.rests_button,self.save_button,self.new_button): controls.addWidget(w)
         ll.addLayout(controls)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.staff = StaffView(); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
@@ -250,6 +262,10 @@ class MainWindow(QMainWindow):
         self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
     def set_tempo(self, value: int) -> None:
         self.tempo_bpm = value; self.staff.tempo_bpm = value; self.staff.update()
+    def set_time_signature(self, value: str) -> None:
+        self.time_signature = value; self.staff.time_signature = value; self.staff.update()
+    def set_quantisation(self, value: str) -> None:
+        self.quantisation = value; self.staff.quantisation = value; self.staff.update()
     def set_key(self, value: str) -> None:
         self.key_signature = value; self.staff.key_signature = value; self.staff.update()
     def set_auto_rests(self, enabled: bool) -> None:
@@ -271,7 +287,7 @@ class MainWindow(QMainWindow):
         name,ok = QInputDialog.getText(self,"Save sheet","Name this recording:")
         if not ok or not name.strip(): return
         safe = "".join(c for c in name.strip() if c.isalnum() or c in " -_").strip() or "Untitled"
-        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"auto_rests":self.auto_rests,"time_signature":"4/4"}
+        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"auto_rests":self.auto_rests,"time_signature":self.time_signature,"quantisation":self.quantisation}
         path=library_dir()/(safe+".json")
         if path.exists():
             answer=QMessageBox.question(self,"Replace sheet",f"{safe} already exists. Replace it?")
@@ -285,7 +301,7 @@ class MainWindow(QMainWindow):
         if not item: return
         path=library_dir()/(item.text()+".json")
         try:
-            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
+            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.time_signature=data.get("time_signature","4/4"); self.quantisation=data.get("quantisation","None"); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature); self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.time_signature=self.time_signature; self.staff.quantisation=self.quantisation; self.staff.key_signature=self.key_signature; self.auto_rests=bool(data.get("auto_rests",True)); self.staff.auto_rests=self.auto_rests; self.rests_button.setChecked(self.auto_rests); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
         except Exception as exc: QMessageBox.critical(self,"Could not open sheet",str(exc))
     def delete_selected(self) -> None:
         item=self.library_list.currentItem()
