@@ -48,7 +48,16 @@ def build_musicxml(data: dict) -> str:
     measure_ms = beat_ms * numerator * 4 / denominator
     total_ms = max([int(n.get("start", 0)) + max(1, int(n.get("duration", 350))) for _, n in notes] + [origin + measure_ms])
     measure_count = max(1, int((total_ms - origin + measure_ms - 1) // measure_ms))
-    ties = {tuple(map(int, pair)) for pair in data.get("ties", []) if len(pair) == 2}
+    notes_by_index = {index: note for index, note in notes}
+    ties = set()
+    for pair in data.get("ties", []):
+        if len(pair) != 2: continue
+        first, second = map(int, pair)
+        if first in notes_by_index and second in notes_by_index:
+            a, b = notes_by_index[first], notes_by_index[second]
+            if (int(a.get("pitch", -1)) == int(b.get("pitch", -2))
+                    and int(b.get("start", 0)) > int(a.get("start", 0))):
+                ties.add((first, second))
     for measure_index in range(measure_count):
         measure = ET.SubElement(part, "measure", number=str(measure_index + 1))
         if measure_index == 0:
@@ -168,7 +177,16 @@ def build_midi(data: dict) -> bytes:
     notes = list(data.get("notes", []))
     origin_candidates = [int(n.get("start", 0)) for n in notes] + [int(p.get("time", 0)) for p in data.get("pedals", [])]
     origin = min(origin_candidates) if origin_candidates else 0
-    ties = {int(a): int(b) for a, b in data.get("ties", []) if 0 <= int(a) < len(notes) and 0 <= int(b) < len(notes)}
+    ties = {}
+    for pair in data.get("ties", []):
+        if len(pair) != 2: continue
+        first, second = map(int, pair)
+        if 0 <= first < len(notes) and 0 <= second < len(notes):
+            a, b = notes[first], notes[second]
+            if (int(a.get("pitch", -1)) == int(b.get("pitch", -2))
+                    and int(a.get("channel", 0)) == int(b.get("channel", 0))
+                    and int(b.get("start", 0)) > int(a.get("start", 0))):
+                ties[first] = second
     incoming = set(ties.values())
     consumed = set()
     for index, note in enumerate(notes):
