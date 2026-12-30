@@ -13,7 +13,7 @@ from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QAction
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
     QVBoxLayout, QWidget, QScrollArea, QTabWidget, QListWidget, QFileDialog,
-    QMessageBox, QInputDialog,
+    QMessageBox, QInputDialog, QSpinBox,
 )
 
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
@@ -37,6 +37,8 @@ class StaffView(QWidget):
         self.paused = False
         self.origin_ms: int | None = None
         self.pixels_per_second = 120.0
+        self.tempo_bpm = 120
+        self.key_signature = "C major"
         self.setStyleSheet("background:#000;")
 
     def clear(self) -> None:
@@ -46,6 +48,8 @@ class StaffView(QWidget):
     def load_data(self, data: dict) -> None:
         self.records = list(data.get("notes", []))
         self.pedals = list(data.get("pedals", []))
+        self.tempo_bpm = int(data.get("tempo_bpm", 120))
+        self.key_signature = data.get("key_signature", "C major")
         times = [n.get("start", 0) for n in self.records] + [p.get("time", 0) for p in self.pedals]
         self.origin_ms = min(times) if times else None
         self._resize_for_content(); self.update()
@@ -86,10 +90,21 @@ class StaffView(QWidget):
         p.setFont(QFont("Segoe UI Symbol", 34))
         p.drawText(28, treble_top + 42, "𝄞"); p.drawText(28, bass_top + 42, "𝄢")
         p.setFont(QFont("Segoe UI", 9)); p.drawText(26, 355, "PED.")
-        # Bar lines: 4/4 at 120 BPM (2 seconds per measure).
+        # Bar spacing follows the selected tempo in 4/4.
+        beat_ms = 60000 / max(1, self.tempo_bpm)
+        measure_px = beat_ms * 4 / 1000 * self.pixels_per_second
         p.setPen(QPen(Qt.GlobalColor.white, 0.8))
-        for x in range(145, self.width(), 240):
-            p.drawLine(x, treble_top, x, bass_top + 48)
+        x = 145
+        while x < self.width():
+            p.drawLine(int(x), treble_top, int(x), bass_top + 48)
+            x += measure_px
+        key_order = {"C major": ("", 0), "G major": ("♯", 1), "D major": ("♯", 2), "A major": ("♯", 3), "E major": ("♯", 4), "B major": ("♯", 5), "F♯ major": ("♯", 6), "C♯ major": ("♯", 7), "F major": ("♭", 1), "B♭ major": ("♭", 2), "E♭ major": ("♭", 3), "A♭ major": ("♭", 4), "D♭ major": ("♭", 5), "G♭ major": ("♭", 6), "C♭ major": ("♭", 7)}
+        accidental, key_count = key_order.get(self.key_signature, ("", 0))
+        if key_count:
+            p.setFont(QFont("Segoe UI Symbol", 14)); p.setPen(white)
+            positions = [3, 0, 4, 1, 5, 2, 6] if accidental == "♯" else [6, 2, 5, 1, 4, 0, 3]
+            for i in range(key_count):
+                p.drawText(115 + i * 13, int(treble_top + 53 - positions[i] * (gap / 2)), accidental)
         # Notes at time-proportional horizontal positions; simultaneous notes share x.
         origin = self.origin_ms or 0
         grouped: dict[int, list[dict]] = defaultdict(list)
@@ -123,6 +138,19 @@ class StaffView(QWidget):
                     p.drawLine(sx, ey, sx + (10 if stem_up else -10), ey + (7 if stem_up else -7))
                 elif dur >= 850:
                     p.setBrush(Qt.BrushStyle.NoBrush); p.drawEllipse(x - 7, y - 4, 14, 8)
+        # Infer rests from gaps after merging overlapping note activity.
+        intervals = sorted((int(n["start"]), int(n.get("end") or (n["start"] + n.get("duration", 350)))) for n in self.records)
+        merged = []
+        for start, end in intervals:
+            if merged and start <= merged[-1][1]: merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else: merged.append((start, end))
+        if self.origin_ms is not None:
+            p.setPen(white); p.setFont(QFont("Segoe UI Symbol", 18))
+            for (_, previous_end), (next_start, _) in zip(merged, merged[1:]):
+                gap_ms = next_start - previous_end
+                if gap_ms >= beat_ms * 0.35:
+                    x = 145 + int((previous_end - origin) / 1000 * self.pixels_per_second)
+                    p.drawText(x, treble_top + 34, "𝄾" if gap_ms < beat_ms * 0.9 else ("𝄽" if gap_ms < beat_ms * 1.8 else "𝄼"))
         # Sustain pedal spans are drawn as conventional Ped. and release marks.
         pedal_down = None
         p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
@@ -172,6 +200,7 @@ class MainWindow(QMainWindow):
         super().__init__(); self.setWindowTitle("NoteFlow — Live Piano Transcription"); self.resize(1250, 820); self.setMinimumSize(900, 620)
         self.worker = MidiWorker(); self.worker.status.connect(self.set_status); self.worker.devices.connect(self.show_devices); self.worker.note.connect(self.show_note); self.worker.error.connect(self.show_error); self.worker.start()
         self.paused = False; self.pending: dict[tuple[int, int], list[int]] = {}; self.count = 0
+        self.tempo_bpm = 120; self.key_signature = "C major"
         root = QWidget(); root.setStyleSheet("QWidget{background:#080808;color:#f5f5f5;font-family:'Segoe UI';} QLabel#muted{color:#aaa;} QPushButton,QComboBox,QListWidget{background:#191919;color:#fff;border:1px solid #555;border-radius:6px;padding:8px;} QPushButton:hover{background:#303030;} QTabWidget::pane{border:1px solid #333;}")
         outer = QVBoxLayout(root); outer.setContentsMargins(22,18,22,18)
         title = QLabel("NoteFlow"); title.setStyleSheet("font-size:28px;font-weight:700;")
@@ -182,9 +211,11 @@ class MainWindow(QMainWindow):
         self.device_box = QComboBox(); self.device_box.setMinimumWidth(260); self.connect_button = QPushButton("Connect"); self.connect_button.clicked.connect(self.connect_device)
         self.disconnect_button = QPushButton("Disconnect"); self.disconnect_button.clicked.connect(lambda: self.worker.send("disconnect"))
         self.pause_button = QPushButton("Pause writing"); self.pause_button.clicked.connect(self.toggle_pause)
+        self.tempo_box = QSpinBox(); self.tempo_box.setRange(40, 240); self.tempo_box.setValue(120); self.tempo_box.setSuffix(" BPM"); self.tempo_box.valueChanged.connect(self.set_tempo)
+        self.key_box = QComboBox(); self.key_box.addItems(["C major","G major","D major","A major","E major","B major","F♯ major","C♯ major","F major","B♭ major","E♭ major","A♭ major","D♭ major","G♭ major","C♭ major"]); self.key_box.currentTextChanged.connect(self.set_key)
         self.save_button = QPushButton("Save sheet"); self.save_button.clicked.connect(self.save_sheet)
         self.new_button = QPushButton("New sheet"); self.new_button.clicked.connect(self.new_sheet)
-        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.save_button,self.new_button): controls.addWidget(w)
+        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.tempo_box,self.key_box,self.save_button,self.new_button): controls.addWidget(w)
         ll.addLayout(controls)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.staff = StaffView(); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
@@ -215,6 +246,10 @@ class MainWindow(QMainWindow):
         elif event.kind == "note_off" and not self.paused: self.staff.add_event(event)
         elif event.kind in ("sustain_on","sustain_off") and not self.paused: self.staff.add_event(event)
         self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
+    def set_tempo(self, value: int) -> None:
+        self.tempo_bpm = value; self.staff.tempo_bpm = value; self.staff.update()
+    def set_key(self, value: str) -> None:
+        self.key_signature = value; self.staff.key_signature = value; self.staff.update()
     def toggle_pause(self) -> None:
         self.paused = not self.paused; self.pause_button.setText("Resume writing" if self.paused else "Pause writing"); self.set_status("Writing paused — MIDI remains connected." if self.paused else "Writing resumed.")
     def set_status(self,message:str) -> None: self.status_label.setText(message)
@@ -230,7 +265,7 @@ class MainWindow(QMainWindow):
         name,ok = QInputDialog.getText(self,"Save sheet","Name this recording:")
         if not ok or not name.strip(): return
         safe = "".join(c for c in name.strip() if c.isalnum() or c in " -_").strip() or "Untitled"
-        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"tempo_bpm":120,"time_signature":"4/4"}
+        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"time_signature":"4/4"}
         path=library_dir()/(safe+".json")
         if path.exists():
             answer=QMessageBox.question(self,"Replace sheet",f"{safe} already exists. Replace it?")
@@ -244,7 +279,7 @@ class MainWindow(QMainWindow):
         if not item: return
         path=library_dir()/(item.text()+".json")
         try:
-            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
+            data=json.loads(path.read_text(encoding="utf-8")); self.staff.load_data(data); self.tempo_bpm=int(data.get("tempo_bpm",120)); self.key_signature=data.get("key_signature","C major"); self.tempo_box.setValue(self.tempo_bpm); self.key_box.setCurrentText(self.key_signature); self.staff.tempo_bpm=self.tempo_bpm; self.staff.key_signature=self.key_signature; self.count=len(data.get("notes",[])); self.event_label.setText(f"Notes in sheet: {self.count}"); self.tabs.setCurrentIndex(0); self.scroll.horizontalScrollBar().setValue(0); self.set_status(f"Opened '{data.get('title',item.text())}'.")
         except Exception as exc: QMessageBox.critical(self,"Could not open sheet",str(exc))
     def delete_selected(self) -> None:
         item=self.library_list.currentItem()
