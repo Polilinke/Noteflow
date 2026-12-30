@@ -62,3 +62,24 @@ def test_musicxml_marks_simultaneous_notes_as_chord_tones():
     ]
     root = ET.fromstring(build_musicxml(data))
     assert len(root.findall(".//chord")) == 2
+
+
+def test_midi_exports_sustain_pedal_controller_events():
+    data = dict(SAMPLE)
+    data["pedals"] = [{"time": 1000, "down": True}, {"time": 1500, "down": False}]
+    midi = build_midi(data)
+    assert bytes([0xB0, 64, 127]) in midi
+    assert bytes([0xB0, 64, 0]) in midi
+
+
+def test_midi_merges_tied_notes_into_one_sustained_note():
+    data = dict(SAMPLE)
+    data["notes"] = [
+        {"pitch": 60, "start": 1000, "duration": 500, "velocity": 80, "channel": 0},
+        {"pitch": 60, "start": 1500, "duration": 500, "velocity": 80, "channel": 0},
+    ]
+    data["ties"] = [[0, 1]]
+    midi = build_midi(data)
+    # One note-on and one note-off, rather than two repeated attacks.
+    assert midi.count(bytes([0x90, 60, 80])) == 1
+    assert midi.count(bytes([0x80, 60, 0])) == 1
