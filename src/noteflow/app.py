@@ -383,7 +383,7 @@ class StaffView(QWidget):
                         p.drawText(115 + i * 13, int(staff_top + 53 - positions[i] * gap / 2), accidental)
             p.setPen(QPen(Qt.GlobalColor.white, 0.8))
             bar_time = origin + system * system_duration
-            while bar_time <= origin + (system + 1) * system_duration:
+            while bar_time < origin + (system + 1) * system_duration:
                 x, _, _ = self.score_position(int(bar_time))
                 if x >= 145:
                     p.drawLine(x, treble_top, x, bass_top + 48)
