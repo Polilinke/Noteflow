@@ -692,6 +692,8 @@ class MainWindow(QMainWindow):
             self.count_in_timer.stop()
             self.metronome_timer.stop()
             self.elapsed_timer.stop()
+            if self.recording_started_at is not None:
+                self.take_elapsed_ms = int((time.monotonic() - self.recording_started_at) * 1000)
             self.recording_active = False
             self.count_in_remaining = 0
             self.recording_started_at = None
@@ -781,11 +783,11 @@ class MainWindow(QMainWindow):
 
     def apply_note_edit(self) -> None:
         self.staff.update_selected_note(self.edit_pitch_box.value(), self.edit_duration_box.value())
-        self.set_status("Selected note updated.")
+        self.autosave_current_take(); self.set_status("Selected note updated.")
 
     def delete_selected_note(self) -> None:
         self.staff.delete_selected_note()
-        self.set_status("Selected note deleted.")
+        self.autosave_current_take(); self.set_status("Selected note deleted.")
 
     def toggle_tie(self) -> None:
         if self.staff.pending_tie_start is None:
@@ -901,6 +903,7 @@ class MainWindow(QMainWindow):
         self.refresh_intelligence_views(); self.staff.update()
 
     def open_selected_take(self) -> None:
+        if self.recording_active or self.count_in_remaining: self.toggle_recording()
         path = self.selected_take_path()
         if not path: return
         try:
@@ -925,6 +928,8 @@ class MainWindow(QMainWindow):
     def delete_selected_take(self) -> None:
         path = self.selected_take_path()
         if not path: return
+        if self.recording_active and path.stem == self.current_take_id:
+            self.set_status("Stop recording before deleting the active take."); return
         if QMessageBox.question(self, "Delete take", f"Delete '{path.stem}'? This cannot be undone.") != QMessageBox.StandardButton.Yes: return
         path.unlink(missing_ok=True); self.refresh_takes(); self.set_status("Take deleted.")
 
@@ -973,6 +978,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self,event) -> None:
         self.count_in_timer.stop(); self.metronome_timer.stop(); self.elapsed_timer.stop(); self.autosave_timer.stop()
         self.autosave_current_take(final=True)
+        self.recovery_path.unlink(missing_ok=True)
         self.worker.send("stop"); self.worker.wait(2500); super().closeEvent(event)
 
 def main() -> None:
