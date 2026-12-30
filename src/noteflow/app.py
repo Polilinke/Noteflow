@@ -862,7 +862,7 @@ class MainWindow(QMainWindow):
                 "quantisation": self.quantisation}
 
     def autosave_current_take(self, final: bool = False) -> None:
-        if not self.current_take_id or (not self.staff.records and not self.staff.pedals): return
+        if not self.current_take_id: return
         try:
             payload = self.take_payload()
             write_json_atomic(takes_dir() / f"{self.current_take_id}.json", payload)
