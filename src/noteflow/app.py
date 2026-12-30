@@ -287,7 +287,6 @@ class MainWindow(QMainWindow):
             self.count_in_remaining = 0
             self.recording_started_at = None
             self.record_button.setText("Start recording")
-            self.recording_time_label.setText("00:00")
             self.set_status("Recording stopped.")
             return
         bars = int(self.count_in_box.currentText().split()[0])
