@@ -10,7 +10,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal, QStandardPaths, QTimer
-from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QAction
+from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QAction, QPainterPath
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
     QVBoxLayout, QWidget, QScrollArea, QTabWidget, QListWidget, QFileDialog,
@@ -20,12 +20,10 @@ from PySide6.QtWidgets import (
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
 from noteflow.notation import note_name, note_spelling, staff_position
 
-
 def library_dir() -> Path:
     path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / "Sheets"
     path.mkdir(parents=True, exist_ok=True)
     return path
-
 
 class StaffView(QWidget):
     note_selected = Signal(int, object)
@@ -36,6 +34,8 @@ class StaffView(QWidget):
         self.setMinimumWidth(1500)
         self.records: list[dict] = []
         self.pedals: list[dict] = []
+        self.ties: list[list[int]] = []
+        self.pending_tie_start: int | None = None
         self.paused = False
         self.origin_ms: int | None = None
         self.pixels_per_second = 120.0
@@ -50,12 +50,14 @@ class StaffView(QWidget):
         self.setStyleSheet("background:#000;")
 
     def clear(self) -> None:
-        self.records.clear(); self.pedals.clear(); self.origin_ms = None; self.selected_index = None
+        self.records.clear(); self.pedals.clear(); self.ties.clear(); self.pending_tie_start = None; self.origin_ms = None; self.selected_index = None
         self.setMinimumWidth(1500); self.update()
 
     def load_data(self, data: dict) -> None:
         self.records = list(data.get("notes", []))
         self.pedals = list(data.get("pedals", []))
+        self.ties = [list(pair) for pair in data.get("ties", []) if isinstance(pair, (list, tuple)) and len(pair) == 2]
+        self.pending_tie_start = None
         self.tempo_bpm = int(data.get("tempo_bpm", 120))
         self.time_signature = data.get("time_signature", "4/4")
         self.quantisation = data.get("quantisation", "None")
@@ -133,6 +135,7 @@ class StaffView(QWidget):
         note["pitch"] = max(21, min(108, original_pitch - int(round(dy / 6))))
         if note.get("end") is not None:
             note["end"] = note["start"] + int(note.get("duration", 350))
+        self._prune_invalid_ties()
         self._resize_for_content()
         self.note_selected.emit(self.selected_index, dict(note))
         self.update()
@@ -148,6 +151,7 @@ class StaffView(QWidget):
         self.records[self.selected_index]["duration"] = max(50, duration)
         if self.records[self.selected_index].get("end") is not None:
             self.records[self.selected_index]["end"] = self.records[self.selected_index]["start"] + self.records[self.selected_index]["duration"]
+        self._prune_invalid_ties()
         self._resize_for_content()
         self.note_selected.emit(self.selected_index, dict(self.records[self.selected_index]))
         self.update()
@@ -155,11 +159,77 @@ class StaffView(QWidget):
     def delete_selected_note(self) -> None:
         if self.selected_index is None or not 0 <= self.selected_index < len(self.records):
             return
-        del self.records[self.selected_index]
+        deleted = self.selected_index
+        del self.records[deleted]
+        adjusted = []
+        for first, second in self.ties:
+            if deleted in (first, second):
+                continue
+            adjusted.append([first - (first > deleted), second - (second > deleted)])
+        self.ties = adjusted
+        if self.pending_tie_start is not None:
+            if self.pending_tie_start == deleted:
+                self.pending_tie_start = None
+            elif self.pending_tie_start > deleted:
+                self.pending_tie_start -= 1
         self.selected_index = None
         self._resize_for_content()
         self.note_selected.emit(-1, {})
         self.update()
+
+    def start_tie(self) -> bool:
+        if self.selected_index is None or not 0 <= self.selected_index < len(self.records):
+            return False
+        self.pending_tie_start = self.selected_index
+        return True
+
+    def finish_tie(self) -> tuple[bool, str]:
+        first = self.pending_tie_start
+        second = self.selected_index
+        if first is None:
+            return False, "Select the first note, then choose Start tie."
+        if second is None or not 0 <= second < len(self.records):
+            return False, "Select the next note to complete the tie."
+        if first == second:
+            return False, "Choose a different note to complete the tie."
+        a, b = self.records[first], self.records[second]
+        if int(a["pitch"]) != int(b["pitch"]):
+            return False, "A tie must connect notes of exactly the same pitch."
+        if int(b["start"]) <= int(a["start"]):
+            return False, "The second note must occur after the first note."
+        if [first, second] in self.ties:
+            self.pending_tie_start = None
+            return False, "Those notes are already tied."
+        if any(first in pair or second in pair for pair in self.ties):
+            return False, "One of these notes is already part of a tie."
+        self.ties.append([first, second])
+        self.pending_tie_start = None
+        self.update()
+        return True, "Tie added."
+
+    def cancel_tie(self) -> None:
+        self.pending_tie_start = None
+
+    def remove_tie_for_selected_note(self) -> bool:
+        if self.selected_index is None:
+            return False
+        before = len(self.ties)
+        self.ties = [pair for pair in self.ties if self.selected_index not in pair]
+        if self.pending_tie_start == self.selected_index:
+            self.pending_tie_start = None
+        changed = len(self.ties) != before
+        if changed:
+            self.update()
+        return changed
+
+    def _prune_invalid_ties(self) -> None:
+        self.ties = [
+            [first, second] for first, second in self.ties
+            if 0 <= first < len(self.records)
+            and 0 <= second < len(self.records)
+            and int(self.records[first]["pitch"]) == int(self.records[second]["pitch"])
+            and int(self.records[second]["start"]) > int(self.records[first]["start"])
+        ]
 
     def paintEvent(self, _event) -> None:
         p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -313,6 +383,28 @@ class StaffView(QWidget):
             p.setPen(QPen(Qt.GlobalColor.white, 1.4))
             p.drawLine(item["stem_x"], item["y"], item["stem_x"], end_y)
             p.drawLine(item["stem_x"], end_y, item["stem_x"] + (10 if item["stem_up"] else -10), end_y + (7 if item["stem_up"] else -7))
+        # Draw explicit ties above/below the noteheads. Ties are stored as note-index pairs.
+        for first_index, second_index in self.ties:
+            if not (0 <= first_index < len(self.records) and 0 <= second_index < len(self.records)):
+                continue
+            first_note = self.records[first_index]
+            second_note = self.records[second_index]
+            x1, y1 = self._note_screen_position(first_note)
+            x2, y2 = self._note_screen_position(second_note)
+            if x2 <= x1:
+                continue
+            # Keep the arc clear of stems and noteheads; it naturally crosses bar/page lines.
+            arc_offset = -25
+            path = QPainterPath()
+            path.moveTo(x1 + 7, y1 - 2)
+            path.cubicTo(x1 + (x2 - x1) * 0.28, y1 + arc_offset,
+                         x1 + (x2 - x1) * 0.72, y2 + arc_offset,
+                         x2 - 7, y2 - 2)
+            tie_color = Qt.GlobalColor.cyan if self.selected_index in (first_index, second_index) else Qt.GlobalColor.white
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(tie_color, 1.8))
+            p.drawPath(path)
+
         # Infer rests from gaps after merging overlapping note activity.
         intervals = sorted((int(n["start"]), int(n.get("end") or (n["start"] + n.get("duration", 350)))) for n in self.records)
         merged = []
@@ -349,7 +441,6 @@ class StaffView(QWidget):
             p.drawLine(pedal_down + 2, 380, min(self.width() - 20, pedal_down + 180), 380)
         p.end()
 
-
 class MidiWorker(QThread):
     status = Signal(str); devices = Signal(object); note = Signal(object); error = Signal(str)
     def __init__(self) -> None:
@@ -376,7 +467,6 @@ class MidiWorker(QThread):
             print(f"NoteFlow Bluetooth connection error: {type(exc).__name__}: {exc}", flush=True); traceback.print_exc(); self.error.emit(f"{type(exc).__name__}: {exc}")
     def send(self, command: str, value=None) -> None:
         if self.loop and self._command: asyncio.run_coroutine_threadsafe(self._command.put((command, value)), self.loop)
-
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
@@ -425,7 +515,10 @@ class MainWindow(QMainWindow):
         edit_controls.addWidget(self.edit_duration_box)
         self.apply_edit_button = QPushButton("Apply note edit"); self.apply_edit_button.setEnabled(False); self.apply_edit_button.clicked.connect(self.apply_note_edit)
         self.delete_note_button = QPushButton("Delete selected note"); self.delete_note_button.setEnabled(False); self.delete_note_button.clicked.connect(self.delete_selected_note)
-        edit_controls.addWidget(self.apply_edit_button); edit_controls.addWidget(self.delete_note_button); edit_controls.addStretch(1)
+        edit_controls.addWidget(self.apply_edit_button); edit_controls.addWidget(self.delete_note_button)
+        self.tie_button = QPushButton("Start tie"); self.tie_button.setEnabled(False); self.tie_button.clicked.connect(self.toggle_tie)
+        self.remove_tie_button = QPushButton("Remove tie"); self.remove_tie_button.setEnabled(False); self.remove_tie_button.clicked.connect(self.remove_selected_tie)
+        edit_controls.addWidget(self.tie_button); edit_controls.addWidget(self.remove_tie_button); edit_controls.addStretch(1)
         ll.addLayout(edit_controls)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.staff = StaffView(); self.staff.note_selected.connect(self.on_note_selected); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
@@ -529,6 +622,12 @@ class MainWindow(QMainWindow):
         enabled = index >= 0 and bool(note)
         self.apply_edit_button.setEnabled(enabled)
         self.delete_note_button.setEnabled(enabled)
+        self.tie_button.setEnabled(enabled or self.staff.pending_tie_start is not None)
+        self.remove_tie_button.setEnabled(enabled and any(index in pair for pair in self.staff.ties for index in [self.staff.selected_index]))
+        if self.staff.pending_tie_start is not None:
+            self.tie_button.setText("Finish tie")
+        else:
+            self.tie_button.setText("Start tie")
         if enabled:
             self.edit_pitch_box.setValue(int(note.get("pitch", 60)))
             self.edit_duration_box.setValue(int(note.get("duration", 350)))
@@ -543,6 +642,29 @@ class MainWindow(QMainWindow):
     def delete_selected_note(self) -> None:
         self.staff.delete_selected_note()
         self.set_status("Selected note deleted.")
+
+    def toggle_tie(self) -> None:
+        if self.staff.pending_tie_start is None:
+            if self.staff.start_tie():
+                self.tie_button.setText("Finish tie")
+                self.set_status("First note selected for tie. Now select the next note.")
+            return
+        success, message = self.staff.finish_tie()
+        if success:
+            self.tie_button.setText("Start tie")
+            self.set_status(message)
+        else:
+            self.set_status(message)
+        self.on_note_selected(self.staff.selected_index if self.staff.selected_index is not None else -1,
+                              dict(self.staff.records[self.staff.selected_index]) if self.staff.selected_index is not None else {})
+
+    def remove_selected_tie(self) -> None:
+        if self.staff.remove_tie_for_selected_note():
+            self.set_status("Tie removed.")
+        else:
+            self.set_status("The selected note has no tie to remove.")
+        self.on_note_selected(self.staff.selected_index if self.staff.selected_index is not None else -1,
+                              dict(self.staff.records[self.staff.selected_index]) if self.staff.selected_index is not None else {})
 
     def set_tempo(self, value: int) -> None:
         self.tempo_bpm = value; self.staff.tempo_bpm = value; self.staff.update()
@@ -574,7 +696,7 @@ class MainWindow(QMainWindow):
         name,ok = QInputDialog.getText(self,"Save sheet","Name this recording:")
         if not ok or not name.strip(): return
         safe = "".join(c for c in name.strip() if c.isalnum() or c in " -_").strip() or "Untitled"
-        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"auto_rests":self.auto_rests,"time_signature":self.time_signature,"quantisation":self.quantisation}
+        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"ties":self.staff.ties,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"auto_rests":self.auto_rests,"time_signature":self.time_signature,"quantisation":self.quantisation}
         path=library_dir()/(safe+".json")
         if path.exists():
             answer=QMessageBox.question(self,"Replace sheet",f"{safe} already exists. Replace it?")
@@ -598,7 +720,6 @@ class MainWindow(QMainWindow):
     def closeEvent(self,event) -> None:
         self.count_in_timer.stop(); self.metronome_timer.stop(); self.elapsed_timer.stop()
         self.worker.send("stop"); self.worker.wait(2500); super().closeEvent(event)
-
 
 def main() -> None:
     app=QApplication([]); window=MainWindow(); window.show(); app.exec()
