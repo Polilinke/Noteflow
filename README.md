@@ -11,6 +11,13 @@ A Windows desktop piano transcription MVP for the Roland RP107, using Bluetooth 
 
 This first milestone focuses on proving the Bluetooth MIDI connection and correctly receiving note events. Rhythm quantisation, enharmonic spelling, key signatures, notation editing, recording, and PDF/MusicXML export are later milestones.
 
+## Musical intelligence
+
+- A piano-roll companion visualises MIDI pitch, timing, note duration, and velocity.
+- Chord recognition labels common triads and extended chords when their notes begin within a short timing window.
+- MIDI velocity is translated into approximate dynamic markings from ppp through fff. These are estimates, not acoustic loudness measurements.
+- Original MIDI timestamps are retained; the piano roll does not rewrite or quantise the source events.
+
 ## Technology
 
 - Python 3.11+
