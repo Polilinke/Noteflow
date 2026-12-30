@@ -126,6 +126,8 @@ class StaffView(QWidget):
         note = self.records[self.selected_index]
         note["start"] = max(0, original_start + int(dx / self.pixels_per_second * 1000))
         note["pitch"] = max(21, min(108, original_pitch - int(round(dy / 6))))
+        if note.get("end") is not None:
+            note["end"] = note["start"] + int(note.get("duration", 350))
         self._resize_for_content()
         self.note_selected.emit(self.selected_index, dict(note))
         self.update()
@@ -139,6 +141,8 @@ class StaffView(QWidget):
             return
         self.records[self.selected_index]["pitch"] = max(21, min(108, pitch))
         self.records[self.selected_index]["duration"] = max(50, duration)
+        if self.records[self.selected_index].get("end") is not None:
+            self.records[self.selected_index]["end"] = self.records[self.selected_index]["start"] + self.records[self.selected_index]["duration"]
         self._resize_for_content()
         self.note_selected.emit(self.selected_index, dict(self.records[self.selected_index]))
         self.update()
@@ -190,10 +194,10 @@ class StaffView(QWidget):
         quantise_step = {"None": 0, "1/4": beat_ms, "1/8": beat_ms / 2, "1/16": beat_ms / 4, "1/32": beat_ms / 8}[self.quantisation]
         def snapped(value: int) -> int:
             return origin + int(round((value - origin) / quantise_step) * quantise_step) if quantise_step else value
-        for note in self.records:
+        for note_index, note in enumerate(self.records):
             display_start = snapped(int(note["start"]))
             x = 145 + int((display_start - origin) / 1000 * self.pixels_per_second)
-            grouped[x].append({**note, "_display_duration": max(1, snapped(int(note.get("start", 0) + note.get("duration", 350))) - display_start) if quantise_step else int(note.get("duration", 350))})
+            grouped[x].append({**note, "_note_index": note_index, "_display_duration": max(1, snapped(int(note.get("start", 0) + note.get("duration", 350))) - display_start) if quantise_step else int(note.get("duration", 350))})
         for x, chord in grouped.items():
             for note in chord:
                 clef, step = staff_position(int(note["pitch"]))
@@ -207,8 +211,10 @@ class StaffView(QWidget):
                 if accidental:
                     p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Segoe UI Symbol", 13))
                     p.drawText(x - 20, y + 5, accidental)
-                p.setPen(QPen(Qt.GlobalColor.white, 1)); p.setBrush(QBrush(Qt.GlobalColor.white))
-                p.save(); p.translate(x, y); p.rotate(-18); p.drawEllipse(-7, -4, 14, 8); p.restore()
+                is_selected = int(note.get("_note_index", -1)) == self.selected_index
+                note_color = Qt.GlobalColor.cyan if is_selected else Qt.GlobalColor.white
+                p.setPen(QPen(note_color, 2 if is_selected else 1)); p.setBrush(QBrush(note_color))
+                p.save(); p.translate(x, y); p.rotate(-18); p.drawEllipse(-8, -5, 16, 10); p.restore()
                 # Stem direction and duration flag.
                 p.setPen(QPen(Qt.GlobalColor.white, 1.4))
                 stem_up = step <= 2
