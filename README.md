@@ -54,4 +54,4 @@ BLE-MIDI uses the MIDI Bluetooth SIG GATT service UUID `03B80E5A-EDE8-4B33-A751-
 
 ## Current status
 
-Initial MVP scaffold. Hardware testing with an RP107 is still required before claiming reliable connection across Windows Bluetooth drivers.
+The app includes BLE-MIDI capture, recording controls, take management and recovery, section markers, score editing, piano-roll display, chord recognition, and approximate MIDI-velocity dynamics. Hardware testing with an RP107 and Windows Bluetooth drivers is still required; the latest recording-management changes have not yet been verified on the user's machine.
