@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, Signal, QStandardPaths, QTimer
-from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QAction, QPainterPath
+from PySide6.QtGui import QColor, QFont, QPainter, QPen, QBrush, QAction, QPainterPath
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
     QVBoxLayout, QWidget, QScrollArea, QTabWidget, QListWidget, QFileDialog,
@@ -97,10 +97,11 @@ class PianoRollView(QWidget):
             width = max(5, int(duration / 1000 * self.pixels_per_second))
             y = top + (108 - int(note.get("pitch", 60))) * row_height + 1
             velocity = max(1, min(127, int(note.get("velocity", 64))))
-            # Brighter/stronger bars represent higher MIDI velocity; labels remain textual.
-            shade = 55 + int(velocity * 1.5)
-            p.setPen(QPen(Qt.GlobalColor.cyan, 1))
-            p.setBrush(QBrush(Qt.GlobalColor.cyan))
+            # Velocity controls bar opacity, keeping the piano roll readable
+            # while making softer and stronger MIDI attacks visibly distinct.
+            velocity_color = QColor(0, 190, 220, 75 + int(velocity * 180 / 127))
+            p.setPen(QPen(velocity_color, 1))
+            p.setBrush(QBrush(velocity_color))
             p.drawRoundedRect(x, y, width, row_height - 2, 2, 2)
             if width > 48:
                 p.setPen(QPen(Qt.GlobalColor.white, 1))
