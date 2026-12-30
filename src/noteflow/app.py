@@ -410,6 +410,7 @@ class StaffView(QWidget):
 
         # Enforce a small visual gap between distinct onset groups. Timing data
         # remains untouched; this is a display-only collision-avoidance pass.
+        spaced_groups: dict[tuple[int, int, str], list[dict]] = {}
         for system in {key[0] for key in grouped}:
             onset_x = sorted({key[1] for key in grouped if key[0] == system})
             adjusted = {}
@@ -417,12 +418,15 @@ class StaffView(QWidget):
             for original_x in onset_x:
                 adjusted[original_x] = max(original_x, previous + 22)
                 previous = adjusted[original_x]
-            for key in [key for key in grouped if key[0] == system]:
+            for key, chord_notes in list(grouped.items()):
+                if key[0] != system:
+                    continue
                 new_x = adjusted[key[1]]
-                if new_x != key[1]:
-                    for note in grouped[key]:
-                        note["_x"] = new_x
-                    grouped[(key[0], new_x, key[2])] = grouped.pop(key)
+                for note in chord_notes:
+                    note["_x"] = new_x
+                new_key = (key[0], new_x, key[2])
+                spaced_groups.setdefault(new_key, []).extend(chord_notes)
+        grouped = spaced_groups
 
         beam_groups: dict[tuple[int, str, int], list[dict]] = defaultdict(list)
         for (system, x, clef), chord in grouped.items():
