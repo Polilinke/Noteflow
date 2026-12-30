@@ -4,11 +4,12 @@ from __future__ import annotations
 import asyncio
 import json
 import traceback
+import time
 from collections import defaultdict
 from dataclasses import asdict
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QThread, Signal, QStandardPaths
+from PySide6.QtCore import Qt, QThread, Signal, QStandardPaths, QTimer
 from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QAction
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
@@ -211,6 +212,10 @@ class MainWindow(QMainWindow):
         super().__init__(); self.setWindowTitle("NoteFlow — Live Piano Transcription"); self.resize(1250, 820); self.setMinimumSize(900, 620)
         self.worker = MidiWorker(); self.worker.status.connect(self.set_status); self.worker.devices.connect(self.show_devices); self.worker.note.connect(self.show_note); self.worker.error.connect(self.show_error); self.worker.start()
         self.paused = False; self.pending: dict[tuple[int, int], list[int]] = {}; self.count = 0
+        self.recording_active = False; self.count_in_remaining = 0; self.recording_started_at: float | None = None
+        self.count_in_timer = QTimer(self); self.count_in_timer.timeout.connect(self.count_in_tick)
+        self.metronome_timer = QTimer(self); self.metronome_timer.timeout.connect(self.metronome_tick)
+        self.elapsed_timer = QTimer(self); self.elapsed_timer.setInterval(250); self.elapsed_timer.timeout.connect(self.update_recording_time)
         self.tempo_bpm = 120; self.time_signature = "4/4"; self.quantisation = "None"; self.key_signature = "C major"; self.auto_rests = True
         root = QWidget(); root.setStyleSheet("QWidget{background:#080808;color:#f5f5f5;font-family:'Segoe UI';} QLabel#muted{color:#aaa;} QPushButton,QComboBox,QListWidget{background:#191919;color:#fff;border:1px solid #555;border-radius:6px;padding:8px;} QPushButton:hover{background:#303030;} QTabWidget::pane{border:1px solid #333;}")
         outer = QVBoxLayout(root); outer.setContentsMargins(22,18,22,18)
@@ -225,11 +230,15 @@ class MainWindow(QMainWindow):
         self.tempo_box = QSpinBox(); self.tempo_box.setRange(40, 240); self.tempo_box.setValue(120); self.tempo_box.setSuffix(" BPM"); self.tempo_box.valueChanged.connect(self.set_tempo)
         self.time_signature_box = QComboBox(); self.time_signature_box.addItems(["2/4", "3/4", "4/4", "5/4", "6/8", "7/8", "9/8", "12/8"]); self.time_signature_box.setCurrentText("4/4"); self.time_signature_box.currentTextChanged.connect(self.set_time_signature)
         self.quantisation_box = QComboBox(); self.quantisation_box.addItems(["None", "1/4", "1/8", "1/16", "1/32"]); self.quantisation_box.currentTextChanged.connect(self.set_quantisation)
+        self.count_in_box = QComboBox(); self.count_in_box.addItems(["0 bars", "1 bar", "2 bars"]); self.count_in_box.setCurrentText("1 bar")
+        self.metronome_button = QPushButton("Metronome: OFF"); self.metronome_button.setCheckable(True); self.metronome_button.toggled.connect(self.toggle_metronome)
+        self.record_button = QPushButton("Start recording"); self.record_button.clicked.connect(self.toggle_recording)
+        self.recording_time_label = QLabel("00:00"); self.recording_time_label.setMinimumWidth(58)
         self.rests_button = QPushButton("Auto rests: ON"); self.rests_button.setCheckable(True); self.rests_button.setChecked(True); self.rests_button.toggled.connect(self.set_auto_rests)
         self.key_box = QComboBox(); self.key_box.addItems(["C major","G major","D major","A major","E major","B major","F♯ major","C♯ major","F major","B♭ major","E♭ major","A♭ major","D♭ major","G♭ major","C♭ major"]); self.key_box.currentTextChanged.connect(self.set_key)
         self.save_button = QPushButton("Save sheet"); self.save_button.clicked.connect(self.save_sheet)
         self.new_button = QPushButton("New sheet"); self.new_button.clicked.connect(self.new_sheet)
-        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.tempo_box,self.time_signature_box,self.quantisation_box,self.key_box,self.rests_button,self.save_button,self.new_button): controls.addWidget(w)
+        for w in (self.scan_button,self.device_box,self.connect_button,self.disconnect_button,self.pause_button,self.tempo_box,self.time_signature_box,self.quantisation_box,self.count_in_box,self.record_button,self.recording_time_label,self.metronome_button,self.key_box,self.rests_button,self.save_button,self.new_button): controls.addWidget(w)
         ll.addLayout(controls)
         self.scroll = QScrollArea(); self.scroll.setWidgetResizable(False); self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded); self.scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.staff = StaffView(); self.scroll.setWidget(self.staff); ll.addWidget(self.scroll,1)
@@ -251,6 +260,10 @@ class MainWindow(QMainWindow):
         for name,address in devices: self.device_box.addItem(f"{name} · {address}",address)
         if not devices: self.set_status("No matching device found. Wake the piano and scan again.")
     def show_note(self, event: MidiEvent) -> None:
+        if not self.recording_active or self.count_in_remaining > 0:
+            if event.kind in ("sustain_on", "sustain_off"):
+                self.pedal_label.setText("Sustain pedal: pressed" if event.kind == "sustain_on" else "Sustain pedal: released")
+            return
         if event.kind == "sustain_on": self.pedal_label.setText("Sustain pedal: pressed")
         elif event.kind == "sustain_off": self.pedal_label.setText("Sustain pedal: released")
         elif event.kind == "note_on":
@@ -260,8 +273,76 @@ class MainWindow(QMainWindow):
         elif event.kind == "note_off" and not self.paused: self.staff.add_event(event)
         elif event.kind in ("sustain_on","sustain_off") and not self.paused: self.staff.add_event(event)
         self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
+    def toggle_recording(self) -> None:
+        if self.recording_active or self.count_in_remaining > 0:
+            self.count_in_timer.stop()
+            self.metronome_timer.stop()
+            self.elapsed_timer.stop()
+            self.recording_active = False
+            self.count_in_remaining = 0
+            self.recording_started_at = None
+            self.record_button.setText("Start recording")
+            self.recording_time_label.setText("00:00")
+            self.set_status("Recording stopped.")
+            return
+        bars = int(self.count_in_box.currentText().split()[0])
+        numerator, denominator = (int(part) for part in self.time_signature.split("/"))
+        beats_per_bar = numerator * 4 / denominator
+        self.count_in_remaining = int(beats_per_bar * bars)
+        if self.count_in_remaining:
+            beat_ms = max(100, int(60000 / self.tempo_bpm))
+            self.record_button.setText(f"Count-in: {self.count_in_remaining}")
+            self.set_status(f"Count-in: {bars} bar(s). Play when recording begins.")
+            QApplication.beep()
+            self.count_in_timer.start(beat_ms)
+        else:
+            self.begin_recording()
+
+    def count_in_tick(self) -> None:
+        self.count_in_remaining -= 1
+        if self.count_in_remaining > 0:
+            self.record_button.setText(f"Count-in: {self.count_in_remaining}")
+            QApplication.beep()
+        else:
+            self.count_in_timer.stop()
+            self.begin_recording()
+
+    def begin_recording(self) -> None:
+        self.recording_active = True
+        self.recording_started_at = time.monotonic()
+        self.record_button.setText("Stop recording")
+        self.recording_time_label.setText("00:00")
+        self.elapsed_timer.start()
+        if self.metronome_button.isChecked():
+            self.start_metronome()
+        self.set_status("Recording — play your piano.")
+
+    def toggle_metronome(self, enabled: bool) -> None:
+        self.metronome_button.setText("Metronome: ON" if enabled else "Metronome: OFF")
+        if enabled and self.recording_active:
+            self.start_metronome()
+        else:
+            self.metronome_timer.stop()
+
+    def start_metronome(self) -> None:
+        beat_ms = max(100, int(60000 / self.tempo_bpm))
+        self.metronome_timer.start(beat_ms)
+        QApplication.beep()
+
+    def metronome_tick(self) -> None:
+        if self.recording_active and not self.paused:
+            QApplication.beep()
+
+    def update_recording_time(self) -> None:
+        if self.recording_started_at is None:
+            return
+        seconds = int(time.monotonic() - self.recording_started_at)
+        self.recording_time_label.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
+
     def set_tempo(self, value: int) -> None:
         self.tempo_bpm = value; self.staff.tempo_bpm = value; self.staff.update()
+        if self.recording_active and self.metronome_timer.isActive(): self.metronome_timer.start(max(100, int(60000 / value)))
+        if self.count_in_timer.isActive(): self.count_in_timer.start(max(100, int(60000 / value)))
     def set_time_signature(self, value: str) -> None:
         self.time_signature = value; self.staff.time_signature = value; self.staff.update()
     def set_quantisation(self, value: str) -> None:
@@ -277,6 +358,7 @@ class MainWindow(QMainWindow):
     def set_status(self,message:str) -> None: self.status_label.setText(message)
     def show_error(self,message:str) -> None: self.set_status(f"Error: {message}")
     def new_sheet(self) -> None:
+        if self.recording_active or self.count_in_remaining: self.toggle_recording()
         if self.staff.records or self.staff.pedals:
             answer = QMessageBox.question(self,"New sheet","Start a new sheet? Save the current one first if you want to keep it.")
             if answer != QMessageBox.StandardButton.Yes: return
@@ -309,6 +391,7 @@ class MainWindow(QMainWindow):
         path=library_dir()/(item.text()+".json")
         if QMessageBox.question(self,"Delete sheet",f"Delete '{item.text()}'?") == QMessageBox.StandardButton.Yes: path.unlink(missing_ok=True); self.refresh_library()
     def closeEvent(self,event) -> None:
+        self.count_in_timer.stop(); self.metronome_timer.stop(); self.elapsed_timer.stop()
         self.worker.send("stop"); self.worker.wait(2500); super().closeEvent(event)
 
 
