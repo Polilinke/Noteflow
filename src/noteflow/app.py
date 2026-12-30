@@ -146,6 +146,7 @@ class StaffView(QWidget):
         self.markers = list(data.get("markers", []))
         self.ties = [list(pair) for pair in data.get("ties", []) if isinstance(pair, (list, tuple)) and len(pair) == 2]
         self.pending_tie_start = None
+        self.last_auto_scroll_system = 0
         self.tempo_bpm = int(data.get("tempo_bpm", 120))
         self.time_signature = data.get("time_signature", "4/4")
         self.quantisation = data.get("quantisation", "None")
@@ -518,7 +519,7 @@ class MidiWorker(QThread):
 
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
-        super().__init__(); self.setWindowTitle("NoteFlow — Live Piano Transcription"); self.resize(1250, 820); self.setMinimumSize(900, 620)
+        super().__init__(); self.setWindowTitle("NoteFlow — Live Piano Transcription"); self.resize(1250, 980); self.setMinimumSize(900, 760)
         self.worker = MidiWorker(); self.worker.status.connect(self.set_status); self.worker.devices.connect(self.show_devices); self.worker.note.connect(self.show_note); self.worker.error.connect(self.show_error); self.worker.start()
         self.paused = False; self.pending: dict[tuple[int, int], list[int]] = {}; self.count = 0
         self.recording_active = False; self.count_in_remaining = 0; self.recording_started_at: float | None = None
