@@ -101,23 +101,23 @@ def build_musicxml(data: dict) -> str:
                     ET.SubElement(dynamics, dynamic)
                     ET.SubElement(direction, "staff").text = str(staff_number)
                 element = ET.SubElement(measure, "note")
+                if is_chord_tone:
+                    ET.SubElement(element, "chord")
                 pitch = ET.SubElement(element, "pitch")
                 step, alter, octave = _pitch_parts(int(note.get("pitch", 60)))
                 ET.SubElement(pitch, "step").text = step
                 if alter: ET.SubElement(pitch, "alter").text = str(alter)
                 ET.SubElement(pitch, "octave").text = str(octave)
-                if is_chord_tone:
-                    ET.SubElement(element, "chord")
                 ET.SubElement(element, "duration").text = str(duration)
-                ET.SubElement(element, "voice").text = str(staff_number)
-                ET.SubElement(element, "type").text = _note_type(duration_ms, beat_ms)
-                ET.SubElement(element, "staff").text = str(staff_number)
                 notations = None
-                for tie_type, pair_index in (("start", index), ("stop", index)):
+                for tie_type in ("start", "stop"):
                     if any((a == index if tie_type == "start" else b == index) for a, b in ties):
                         ET.SubElement(element, "tie", type=tie_type)
                         if notations is None: notations = ET.SubElement(element, "notations")
                         ET.SubElement(notations, "tied", type=tie_type)
+                ET.SubElement(element, "voice").text = str(staff_number)
+                ET.SubElement(element, "type").text = _note_type(duration_ms, beat_ms)
+                ET.SubElement(element, "staff").text = str(staff_number)
                 articulation = str(note.get("articulation", "None"))
                 if articulation != "None":
                     if notations is None: notations = ET.SubElement(element, "notations")
