@@ -5,6 +5,8 @@ import asyncio
 import json
 import traceback
 import time
+import uuid
+from datetime import datetime
 from collections import defaultdict
 from dataclasses import asdict
 from pathlib import Path
@@ -14,17 +16,35 @@ from PySide6.QtGui import QFont, QPainter, QPen, QBrush, QAction, QPainterPath
 from PySide6.QtWidgets import (
     QApplication, QComboBox, QHBoxLayout, QLabel, QMainWindow, QPushButton,
     QVBoxLayout, QWidget, QScrollArea, QTabWidget, QListWidget, QFileDialog,
-    QMessageBox, QInputDialog, QSpinBox,
+    QMessageBox, QInputDialog, QSpinBox, QListWidgetItem,
 )
 
 from noteflow.ble_midi import BleMidiConnection, MidiEvent
 from noteflow.notation import note_name, note_spelling, staff_position
 from noteflow.musical_intelligence import chord_events, dynamic_from_velocity
 
-def library_dir() -> Path:
-    path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)) / "Sheets"
+def app_data_dir() -> Path:
+    path = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation))
     path.mkdir(parents=True, exist_ok=True)
     return path
+
+
+def library_dir() -> Path:
+    path = app_data_dir() / "Sheets"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def takes_dir() -> Path:
+    path = app_data_dir() / "Takes"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def write_json_atomic(path: Path, data: dict) -> None:
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    temporary.replace(path)
 
 
 class PianoRollView(QWidget):
@@ -97,6 +117,7 @@ class StaffView(QWidget):
         self.setMinimumWidth(1500)
         self.records: list[dict] = []
         self.pedals: list[dict] = []
+        self.markers: list[dict] = []
         self.ties: list[list[int]] = []
         self.pending_tie_start: int | None = None
         self.paused = False
@@ -113,12 +134,13 @@ class StaffView(QWidget):
         self.setStyleSheet("background:#000;")
 
     def clear(self) -> None:
-        self.records.clear(); self.pedals.clear(); self.ties.clear(); self.pending_tie_start = None; self.origin_ms = None; self.selected_index = None
+        self.records.clear(); self.pedals.clear(); self.markers.clear(); self.ties.clear(); self.pending_tie_start = None; self.origin_ms = None; self.selected_index = None
         self.setMinimumWidth(1500); self.update()
 
     def load_data(self, data: dict) -> None:
         self.records = list(data.get("notes", []))
         self.pedals = list(data.get("pedals", []))
+        self.markers = list(data.get("markers", []))
         self.ties = [list(pair) for pair in data.get("ties", []) if isinstance(pair, (list, tuple)) and len(pair) == 2]
         self.pending_tie_start = None
         self.tempo_bpm = int(data.get("tempo_bpm", 120))
@@ -494,6 +516,14 @@ class StaffView(QWidget):
                     else:
                         rest_symbol = "𝄾"  # eighth rest
                     p.drawText(x, treble_top + 34, rest_symbol)
+        # Recording section markers are labelled vertical guides on the score.
+        p.setFont(QFont("Segoe UI", 9, QFont.Weight.Bold))
+        for marker in self.markers:
+            mx = 145 + int((int(marker.get("time", origin)) - origin) / 1000 * self.pixels_per_second)
+            p.setPen(QPen(Qt.GlobalColor.cyan, 1.2, Qt.PenStyle.DashLine))
+            p.drawLine(mx, treble_top - 28, mx, bass_top + 55)
+            p.setPen(QPen(Qt.GlobalColor.cyan, 1))
+            p.drawText(mx + 4, treble_top - 12, str(marker.get("label", "Section")))
         # Sustain pedal spans are drawn as conventional Ped. and release marks.
         pedal_down = None
         p.setPen(QPen(Qt.GlobalColor.white, 1.2)); p.setFont(QFont("Times New Roman", 13, QFont.Weight.Bold))
@@ -542,6 +572,10 @@ class MainWindow(QMainWindow):
         self.worker = MidiWorker(); self.worker.status.connect(self.set_status); self.worker.devices.connect(self.show_devices); self.worker.note.connect(self.show_note); self.worker.error.connect(self.show_error); self.worker.start()
         self.paused = False; self.pending: dict[tuple[int, int], list[int]] = {}; self.count = 0
         self.recording_active = False; self.count_in_remaining = 0; self.recording_started_at: float | None = None
+        self.current_take_id: str | None = None; self.current_take_title = "Untitled take"
+        self.take_started_iso: str | None = None; self.take_elapsed_ms = 0; self.last_event_timestamp_ms: int | None = None
+        self.recovery_path = takes_dir() / "_recovery.json"
+        self.autosave_timer = QTimer(self); self.autosave_timer.setInterval(2000); self.autosave_timer.timeout.connect(self.autosave_current_take)
         self.count_in_timer = QTimer(self); self.count_in_timer.timeout.connect(self.count_in_tick)
         self.metronome_timer = QTimer(self); self.metronome_timer.timeout.connect(self.metronome_tick)
         self.elapsed_timer = QTimer(self); self.elapsed_timer.setInterval(250); self.elapsed_timer.timeout.connect(self.update_recording_time)
@@ -561,6 +595,7 @@ class MainWindow(QMainWindow):
         self.quantisation_box = QComboBox(); self.quantisation_box.addItems(["None", "1/4", "1/8", "1/16", "1/32"]); self.quantisation_box.currentTextChanged.connect(self.set_quantisation)
         self.count_in_box = QComboBox(); self.count_in_box.addItems(["0 bars", "1 bar", "2 bars"]); self.count_in_box.setCurrentText("1 bar")
         self.metronome_button = QPushButton("Metronome: OFF"); self.metronome_button.setCheckable(True); self.metronome_button.toggled.connect(self.toggle_metronome)
+        self.marker_button = QPushButton("Add section marker"); self.marker_button.clicked.connect(self.add_section_marker)
         self.record_button = QPushButton("Start recording"); self.record_button.clicked.connect(self.toggle_recording)
         self.recording_time_label = QLabel("00:00"); self.recording_time_label.setMinimumWidth(58)
         self.rests_button = QPushButton("Auto rests: ON"); self.rests_button.setCheckable(True); self.rests_button.setChecked(True); self.rests_button.toggled.connect(self.set_auto_rests)
@@ -572,7 +607,7 @@ class MainWindow(QMainWindow):
         recording_controls = QHBoxLayout()
         recording_controls.addWidget(QLabel("Count-in")); recording_controls.addWidget(self.count_in_box)
         recording_controls.addWidget(self.record_button); recording_controls.addWidget(QLabel("Elapsed")); recording_controls.addWidget(self.recording_time_label)
-        recording_controls.addWidget(self.metronome_button); recording_controls.addStretch(1)
+        recording_controls.addWidget(self.metronome_button); recording_controls.addWidget(self.marker_button); recording_controls.addStretch(1)
         ll.addLayout(recording_controls)
         edit_controls = QHBoxLayout()
         edit_controls.addWidget(QLabel("Selected note · MIDI pitch"))
@@ -604,7 +639,15 @@ class MainWindow(QMainWindow):
         self.library_list = QListWidget(); bl.addWidget(self.library_list,1)
         row = QHBoxLayout(); refresh = QPushButton("Refresh library"); refresh.clicked.connect(self.refresh_library); open_btn = QPushButton("Open selected"); open_btn.clicked.connect(self.open_selected); delete_btn = QPushButton("Delete selected"); delete_btn.clicked.connect(self.delete_selected)
         row.addWidget(refresh); row.addWidget(open_btn); row.addWidget(delete_btn); bl.addLayout(row); self.tabs.addTab(library,"Sheet library")
-        self.setCentralWidget(root); self.refresh_library()
+        takes = QWidget(); tl = QVBoxLayout(takes)
+        tl.addWidget(QLabel("Recording takes · automatically saved while recording"))
+        self.take_list = QListWidget(); tl.addWidget(self.take_list, 1)
+        take_buttons = QHBoxLayout()
+        for caption, handler in (("Refresh takes", self.refresh_takes), ("Open take", self.open_selected_take), ("Rename take", self.rename_selected_take), ("Delete take", self.delete_selected_take)):
+            button = QPushButton(caption); button.clicked.connect(handler); take_buttons.addWidget(button)
+        tl.addLayout(take_buttons); self.tabs.addTab(takes, "Recording takes")
+        self.setCentralWidget(root); self.refresh_library(); self.refresh_takes()
+        QTimer.singleShot(500, self.check_recovery)
 
     def refresh_intelligence_views(self) -> None:
         self.piano_roll.set_records(self.staff.records, self.staff.origin_ms)
@@ -625,6 +668,7 @@ class MainWindow(QMainWindow):
         for name,address in devices: self.device_box.addItem(f"{name} · {address}",address)
         if not devices: self.set_status("No matching device found. Wake the piano and scan again.")
     def show_note(self, event: MidiEvent) -> None:
+        self.last_event_timestamp_ms = int(event.timestamp_ms)
         if not self.recording_active or self.count_in_remaining > 0:
             if event.kind in ("sustain_on", "sustain_off"):
                 self.pedal_label.setText("Sustain pedal: pressed" if event.kind == "sustain_on" else "Sustain pedal: released")
@@ -641,6 +685,7 @@ class MainWindow(QMainWindow):
         elif event.kind == "note_off" and not self.paused: self.staff.add_event(event)
         elif event.kind in ("sustain_on","sustain_off") and not self.paused: self.staff.add_event(event)
         self.refresh_intelligence_views()
+        self.autosave_current_take()
         self.scroll.horizontalScrollBar().setValue(self.scroll.horizontalScrollBar().maximum())
     def toggle_recording(self) -> None:
         if self.recording_active or self.count_in_remaining > 0:
@@ -651,7 +696,8 @@ class MainWindow(QMainWindow):
             self.count_in_remaining = 0
             self.recording_started_at = None
             self.record_button.setText("Start recording")
-            self.set_status("Recording stopped.")
+            self.autosave_timer.stop(); self.autosave_current_take(final=True)
+            self.set_status("Recording stopped and take saved automatically.")
             return
         bars = int(self.count_in_box.currentText().split()[0])
         numerator, denominator = (int(part) for part in self.time_signature.split("/"))
@@ -676,8 +722,15 @@ class MainWindow(QMainWindow):
             self.begin_recording()
 
     def begin_recording(self) -> None:
+        self.staff.clear(); self.refresh_intelligence_views(); self.count = 0
+        self.event_label.setText("Notes received: 0"); self.latest.setText("Waiting for MIDI input"); self.pending.clear()
+        self.current_take_id = uuid.uuid4().hex
+        self.current_take_title = f"Take {datetime.now().strftime('%Y-%m-%d %H-%M-%S')}"
+        self.take_started_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+        self.take_elapsed_ms = 0; self.last_event_timestamp_ms = None
         self.recording_active = True
         self.recording_started_at = time.monotonic()
+        self.autosave_timer.start(); self.autosave_current_take()
         self.record_button.setText("Stop recording")
         self.recording_time_label.setText("00:00")
         self.elapsed_timer.start()
@@ -704,7 +757,8 @@ class MainWindow(QMainWindow):
     def update_recording_time(self) -> None:
         if self.recording_started_at is None:
             return
-        seconds = int(time.monotonic() - self.recording_started_at)
+        self.take_elapsed_ms = int((time.monotonic() - self.recording_started_at) * 1000)
+        seconds = self.take_elapsed_ms // 1000
         self.recording_time_label.setText(f"{seconds // 60:02d}:{seconds % 60:02d}")
 
     def on_note_selected(self, index: int, note: dict) -> None:
@@ -780,13 +834,122 @@ class MainWindow(QMainWindow):
             answer = QMessageBox.question(self,"New sheet","Start a new sheet? Save the current one first if you want to keep it.")
             if answer != QMessageBox.StandardButton.Yes: return
         self.staff.clear(); self.refresh_intelligence_views(); self.count=0; self.event_label.setText("Notes received: 0"); self.latest.setText("Waiting for MIDI input")
+    def add_section_marker(self) -> None:
+        if not self.staff.records:
+            self.set_status("Record some notes before adding a section marker."); return
+        labels = ["Intro", "Verse", "Pre-Chorus", "Chorus", "Bridge", "Outro", "Custom..."]
+        label, ok = QInputDialog.getItem(self, "Section marker", "Choose a section:", labels, 0, False)
+        if not ok: return
+        if label == "Custom...":
+            label, ok = QInputDialog.getText(self, "Custom marker", "Section name:")
+            if not ok or not label.strip(): return
+        marker_time = self.last_event_timestamp_ms or max(int(n.get("start", 0)) for n in self.staff.records)
+        self.staff.markers.append({"time": int(marker_time), "label": label.strip()})
+        self.staff.update(); self.autosave_current_take(); self.set_status(f"Added {label.strip()} marker.")
+
+    def take_payload(self) -> dict:
+        if self.recording_active and self.recording_started_at is not None:
+            self.take_elapsed_ms = int((time.monotonic() - self.recording_started_at) * 1000)
+        return {"id": self.current_take_id, "title": self.current_take_title,
+                "created_at": self.take_started_iso or datetime.now().astimezone().isoformat(timespec="seconds"),
+                "duration_ms": int(self.take_elapsed_ms), "notes": self.staff.records,
+                "pedals": self.staff.pedals, "ties": self.staff.ties, "markers": self.staff.markers,
+                "tempo_bpm": self.tempo_bpm, "key_signature": self.key_signature,
+                "auto_rests": self.auto_rests, "time_signature": self.time_signature,
+                "quantisation": self.quantisation}
+
+    def autosave_current_take(self, final: bool = False) -> None:
+        if not self.current_take_id or (not self.staff.records and not self.staff.pedals): return
+        try:
+            payload = self.take_payload()
+            write_json_atomic(takes_dir() / f"{self.current_take_id}.json", payload)
+            write_json_atomic(self.recovery_path, payload)
+            if final: self.refresh_takes()
+        except Exception as exc:
+            self.set_status(f"Auto-save error: {exc}")
+
+    def refresh_takes(self) -> None:
+        if not hasattr(self, "take_list"): return
+        self.take_list.clear()
+        files = [p for p in takes_dir().glob("*.json") if p.name != "_recovery.json"]
+        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        for path in files:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                created = data.get("created_at", "Unknown date")
+                seconds = max(0, int(data.get("duration_ms", 0))) // 1000
+                item = QListWidgetItem(f"{data.get('title', path.stem)} · {created} · {seconds // 60:02d}:{seconds % 60:02d} · {len(data.get('notes', []))} notes")
+                item.setData(Qt.ItemDataRole.UserRole, path.name); self.take_list.addItem(item)
+            except Exception: continue
+
+    def selected_take_path(self) -> Path | None:
+        item = self.take_list.currentItem()
+        return takes_dir() / item.data(Qt.ItemDataRole.UserRole) if item else None
+
+    def load_take_data(self, data: dict) -> None:
+        self.staff.load_data(data); self.refresh_intelligence_views()
+        self.tempo_bpm = int(data.get("tempo_bpm", 120)); self.time_signature = data.get("time_signature", "4/4")
+        self.quantisation = data.get("quantisation", "None"); self.key_signature = data.get("key_signature", "C major")
+        self.tempo_box.setValue(self.tempo_bpm); self.time_signature_box.setCurrentText(self.time_signature)
+        self.quantisation_box.setCurrentText(self.quantisation); self.key_box.setCurrentText(self.key_signature)
+        self.staff.tempo_bpm = self.tempo_bpm; self.staff.time_signature = self.time_signature
+        self.staff.quantisation = self.quantisation; self.staff.key_signature = self.key_signature
+        self.auto_rests = bool(data.get("auto_rests", True)); self.staff.auto_rests = self.auto_rests
+        self.rests_button.setChecked(self.auto_rests); self.count = len(data.get("notes", []))
+        self.event_label.setText(f"Notes in take: {self.count}")
+        duration = int(data.get("duration_ms", 0)); self.recording_time_label.setText(f"{duration // 60000:02d}:{(duration // 1000) % 60:02d}")
+        self.refresh_intelligence_views(); self.staff.update()
+
+    def open_selected_take(self) -> None:
+        path = self.selected_take_path()
+        if not path: return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8")); self.load_take_data(data)
+            self.current_take_id = data.get("id", path.stem); self.current_take_title = data.get("title", path.stem)
+            self.take_started_iso = data.get("created_at"); self.take_elapsed_ms = int(data.get("duration_ms", 0))
+            self.tabs.setCurrentIndex(0); self.set_status(f"Opened take '{self.current_take_title}'.")
+        except Exception as exc: QMessageBox.critical(self, "Could not open take", str(exc))
+
+    def rename_selected_take(self) -> None:
+        path = self.selected_take_path()
+        if not path: return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            name, ok = QInputDialog.getText(self, "Rename take", "New take name:", text=data.get("title", "Untitled take"))
+            if not ok or not name.strip(): return
+            data["title"] = name.strip(); write_json_atomic(path, data)
+            if data.get("id") == self.current_take_id: self.current_take_title = name.strip()
+            self.refresh_takes(); self.set_status(f"Renamed take to '{name.strip()}'.")
+        except Exception as exc: QMessageBox.critical(self, "Could not rename take", str(exc))
+
+    def delete_selected_take(self) -> None:
+        path = self.selected_take_path()
+        if not path: return
+        if QMessageBox.question(self, "Delete take", f"Delete '{path.stem}'? This cannot be undone.") != QMessageBox.StandardButton.Yes: return
+        path.unlink(missing_ok=True); self.refresh_takes(); self.set_status("Take deleted.")
+
+    def check_recovery(self) -> None:
+        if not self.recovery_path.exists(): return
+        try:
+            data = json.loads(self.recovery_path.read_text(encoding="utf-8"))
+            if not data.get("notes") and not data.get("pedals"): return
+            answer = QMessageBox.question(self, "Recover recording", f"A recoverable take '{data.get('title', 'Untitled take')}' was found. Restore it?")
+            if answer == QMessageBox.StandardButton.Yes:
+                self.load_take_data(data); self.current_take_id = data.get("id") or uuid.uuid4().hex
+                self.current_take_title = data.get("title", "Recovered take"); self.take_started_iso = data.get("created_at")
+                self.take_elapsed_ms = int(data.get("duration_ms", 0))
+                write_json_atomic(takes_dir() / f"{self.current_take_id}.json", self.take_payload())
+                self.refresh_takes(); self.set_status("Recovered your previous recording.")
+            else: self.recovery_path.unlink(missing_ok=True)
+        except Exception as exc: self.set_status(f"Recovery check failed: {exc}")
+
     def save_sheet(self) -> None:
         if not self.staff.records and not self.staff.pedals:
             QMessageBox.information(self,"Nothing to save","Play something first, then save the sheet."); return
         name,ok = QInputDialog.getText(self,"Save sheet","Name this recording:")
         if not ok or not name.strip(): return
         safe = "".join(c for c in name.strip() if c.isalnum() or c in " -_").strip() or "Untitled"
-        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"ties":self.staff.ties,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"auto_rests":self.auto_rests,"time_signature":self.time_signature,"quantisation":self.quantisation}
+        data={"title":safe,"notes":self.staff.records,"pedals":self.staff.pedals,"ties":self.staff.ties,"markers":self.staff.markers,"tempo_bpm":self.tempo_bpm,"key_signature":self.key_signature,"auto_rests":self.auto_rests,"time_signature":self.time_signature,"quantisation":self.quantisation}
         path=library_dir()/(safe+".json")
         if path.exists():
             answer=QMessageBox.question(self,"Replace sheet",f"{safe} already exists. Replace it?")
@@ -808,7 +971,8 @@ class MainWindow(QMainWindow):
         path=library_dir()/(item.text()+".json")
         if QMessageBox.question(self,"Delete sheet",f"Delete '{item.text()}'?") == QMessageBox.StandardButton.Yes: path.unlink(missing_ok=True); self.refresh_library()
     def closeEvent(self,event) -> None:
-        self.count_in_timer.stop(); self.metronome_timer.stop(); self.elapsed_timer.stop()
+        self.count_in_timer.stop(); self.metronome_timer.stop(); self.elapsed_timer.stop(); self.autosave_timer.stop()
+        self.autosave_current_take(final=True)
         self.worker.send("stop"); self.worker.wait(2500); super().closeEvent(event)
 
 def main() -> None:
