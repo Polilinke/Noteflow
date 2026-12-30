@@ -513,27 +513,48 @@ class StaffView(QWidget):
             level = beam_level(longest, beat_ms)
             if level:
                 beat_slot = int(max(0, chord[0]["_time"] - origin) // beat_ms)
-                beam_groups[(system, clef, beat_slot)].append({"x": stem_x, "y": end_y, "up": stem_up, "duration": longest, "level": level})
+                beam_groups[(system, clef, beat_slot)].append({
+                    "x": stem_x, "y": end_y, "up": stem_up,
+                    "duration": longest, "level": level, "time": chord[0]["_time"],
+                })
 
-        # Beam adjacent short notes in the same beat; isolated notes keep flags.
-        for beam_group in beam_groups.values():
-            beam_group.sort(key=lambda item: item["x"])
-            if len(beam_group) >= 2 and len({item["up"] for item in beam_group}) == 1:
-                first, last = beam_group[0], beam_group[-1]
-                p.setPen(QPen(Qt.GlobalColor.white, 5))
-                p.drawLine(first["x"], first["y"], last["x"], last["y"])
-                max_level = max(item["level"] for item in beam_group)
-                for beam_number in range(2, max_level + 1):
-                    shift = (7 if first["up"] else -7) * (beam_number - 1)
-                    p.setPen(QPen(Qt.GlobalColor.white, 2))
-                    p.drawLine(first["x"], first["y"] + shift, last["x"], last["y"] + shift)
-            else:
-                for item in beam_group:
-                    direction = 1 if item["up"] else -1
-                    p.setPen(QPen(Qt.GlobalColor.white, 1.4))
-                    for flag in range(item["level"]):
-                        shift = (7 if item["up"] else -7) * flag
-                        p.drawLine(item["x"], item["y"] + shift, item["x"] + 10, item["y"] + shift + direction * 7)
+        # Split beam groups at large timing gaps. Secondary and tertiary beams
+        # are drawn only between notes that actually need those beam levels.
+        for raw_group in beam_groups.values():
+            raw_group.sort(key=lambda item: item["time"])
+            segments: list[list[dict]] = []
+            for item in raw_group:
+                if not segments or item["time"] - segments[-1][-1]["time"] > beat_ms * 0.65:
+                    segments.append([item])
+                else:
+                    segments[-1].append(item)
+            for beam_group in segments:
+                beam_group.sort(key=lambda item: item["x"])
+                if len(beam_group) >= 2 and len({item["up"] for item in beam_group}) == 1:
+                    first, last = beam_group[0], beam_group[-1]
+                    p.setPen(QPen(Qt.GlobalColor.white, 5))
+                    p.drawLine(first["x"], first["y"], last["x"], last["y"])
+                    max_level = max(item["level"] for item in beam_group)
+                    for beam_number in range(2, max_level + 1):
+                        eligible = [item for item in beam_group if item["level"] >= beam_number]
+                        shift = (7 if first["up"] else -7) * (beam_number - 1)
+                        p.setPen(QPen(Qt.GlobalColor.white, 2))
+                        for left_item, right_item in zip(eligible, eligible[1:]):
+                            p.drawLine(left_item["x"], left_item["y"] + shift,
+                                       right_item["x"], right_item["y"] + shift)
+                        if len(eligible) == 1:
+                            lone = eligible[0]
+                            direction = 1 if lone["up"] else -1
+                            p.drawLine(lone["x"], lone["y"] + shift,
+                                       lone["x"] + 10, lone["y"] + shift + direction * 7)
+                else:
+                    for item in beam_group:
+                        direction = 1 if item["up"] else -1
+                        p.setPen(QPen(Qt.GlobalColor.white, 1.4))
+                        for flag in range(item["level"]):
+                            shift = (7 if item["up"] else -7) * flag
+                            p.drawLine(item["x"], item["y"] + shift,
+                                       item["x"] + 10, item["y"] + shift + direction * 7)
 
         for first_index, second_index in self.ties:
             if not (0 <= first_index < len(self.records) and 0 <= second_index < len(self.records)):
