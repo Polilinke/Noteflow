@@ -184,12 +184,20 @@ class StaffView(QWidget):
         elif event.kind == "sustain_off":
             self.pedals.append({"time": event.timestamp_ms, "down": False})
         elif event.kind == "note_on":
-            self.records.append({"pitch": event.note, "velocity": event.velocity, "start": event.timestamp_ms, "duration": 350, "end": None})
+            self.records.append({
+                "pitch": event.note, "channel": event.channel,
+                "velocity": event.velocity, "start": event.timestamp_ms,
+                "duration": 350, "end": None,
+            })
         elif event.kind == "note_off":
-            for note in reversed(self.records):
-                if note["pitch"] == event.note and note.get("end") is None:
+            # Pair note-off with the oldest still-open note of the same pitch
+            # and MIDI channel. This preserves overlapping/repeated-note events.
+            for note in self.records:
+                if (int(note.get("pitch", -1)) == event.note
+                        and int(note.get("channel", 0)) == event.channel
+                        and note.get("end") is None):
                     note["end"] = event.timestamp_ms
-                    note["duration"] = max(90, event.timestamp_ms - note["start"])
+                    note["duration"] = max(1, event.timestamp_ms - int(note["start"]))
                     break
         if self.origin_ms is None:
             self.origin_ms = event.timestamp_ms
@@ -679,7 +687,7 @@ class MainWindow(QMainWindow):
             dynamic_symbol, dynamic_name = dynamic_from_velocity(event.velocity)
             self.latest.setText(f"{note_name(event.note)} · velocity {event.velocity} · {dynamic_symbol} ({dynamic_name})")
             self.event_label.setText(f"Notes received: {self.count}")
-            self.pending.setdefault((event.channel,event.note),[]).append(len(self.staff.records)); self.staff.add_event(event)
+            self.staff.add_event(event)
         elif event.kind == "note_off" and not self.paused: self.staff.add_event(event)
         elif event.kind in ("sustain_on","sustain_off") and not self.paused: self.staff.add_event(event)
         self.refresh_intelligence_views()
